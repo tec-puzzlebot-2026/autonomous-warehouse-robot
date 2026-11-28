@@ -112,7 +112,7 @@ class RestockSettings:
     approach_mode: str = 'vision'
     # Sendero brings the robot this far (fork tips -> face) when the box is farther,
     # outside its costmap inflation; from there on only vision moves it.
-    servo_start_gap: float = 0.60      # m
+    servo_start_gap: float = 0.45      # m
     servo_stop_gap: float = 0.20       # m, fork tips -> face where the servo stops
     servo_max_v: float = 0.08          # m/s
     servo_max_w: float = 0.5           # rad/s
@@ -127,6 +127,9 @@ class RestockSettings:
     rack_square_max_deg: float = 15.0  # rack box: turn by the map's edge only if this close
     # A detection is our box if it lands this close to where we track it on the map.
     servo_match_m: float = 0.40
+    # The bottom edge gives the distance only if the camera looks down on it at least
+    # this steeply; else the box's height in pixels does.
+    bottom_min_deg: float = 12.0
     # The front face is the one with the QR code. At servo_front_gap the robot checks
     # it is in front of that face (within front_tol_deg / front_tol_m); if not it moves
     # there (turn - drive - turn), at most front_max_moves times. No code seen after
@@ -1091,12 +1094,16 @@ class RestockCore:
                 abs(wrap(pose[2] - sp[2])) > 0.05:
             ph['still_pose'], ph['still_since'] = pose, now
         still = now - ph['still_since'] >= self.s.servo_handoff_still_s
-        if seen is None:
-            return
-        gap = seen[0]
         why = None
-        if gap <= self.s.servo_start_gap + self.s.servo_handoff_margin:
-            why = f'box {100 * gap:.0f} cm ahead'
+        if seen is None:
+            if not still:
+                return
+            # Sendero stands still and the camera has no match: do not wait for ever,
+            # the servo turns toward where the box is tracked and looks again.
+            why = (f'robot still for {self.s.servo_handoff_still_s:.0f} s, box not matched in '
+                   f'the image ({ph.get("pick_why", "?")})')
+        elif seen[0] <= self.s.servo_start_gap + self.s.servo_handoff_margin:
+            why = f'box {100 * seen[0]:.0f} cm ahead'
         elif still:
             why = f'robot still for {self.s.servo_handoff_still_s:.0f} s with the box in view'
         if why is None:
@@ -1145,7 +1152,7 @@ class RestockCore:
         u = 0.5 * (x1 + x2)
         gap, how, bearing = None, None, sg.bearing
         if not bottom_cut:
-            p = G.point_at_height(cam, u, y2, z)
+            p = self._bottom_point(cam, u, y2, z)
             if p is not None:
                 gap, how = math.hypot(p[0], p[1]) - self.s.robot_front_x, 'bottom'
                 bearing = math.atan2(p[1], p[0])
@@ -1199,14 +1206,19 @@ class RestockCore:
                 return (src, t, cands[0]) if cands else None
             rel = G.relative(pose, (box.x, box.y, 0.0))
             want = math.atan2(rel[1], rel[0])           # where we track it, as a bearing
+            rng = max(math.hypot(rel[0], rel[1]), 0.3)
             best = None
             for c in cands:
+                # Sideways error at the tracked range: the direction of a box in the
+                # image is exact, its distance is not (a shelf box's bottom edge is
+                # almost level with the camera), so the range only has to be plausible.
+                x1, _, x2, y2 = [float(v) for v in c['box'][:4]]
+                err = abs(wrap(cam.bearing(0.5 * (x1 + x2), y2) - want)) * rng
                 where = self._place(cam, pose, c)
                 if where is not None:
-                    err = math.hypot(where[0] - box.x, where[1] - box.y)
-                else:                                   # cut top and bottom: bearing only
-                    x1, _, x2, _ = c['box'][:4]
-                    err = abs(wrap(cam.bearing(0.5 * (x1 + x2)) - want)) * max(rel[0], 0.3)
+                    r = math.hypot(where[0] - pose[0], where[1] - pose[1])
+                    if abs(r - rng) > max(0.5, 0.5 * rng):
+                        continue                        # same direction, other distance
                 if best is None or err < best[0]:
                     best = (err, c)
             if best is not None and best[0] <= self.s.servo_match_m:
@@ -1215,6 +1227,19 @@ class RestockCore:
                        if best else f'{src}: none')
         self.ph['pick_why'] = '; '.join(why) or 'no detections'
         return None
+
+    def _bottom_point(self, cam, u, v, z):
+        """base_link (x, y) of a box's bottom edge at height z, or None when that edge
+        is too close to the camera's own height to give a distance: a shelf box's
+        bottom is only a few cm below the camera, a pixel there is many cm of range."""
+        p = G.point_at_height(cam, u, v, z)
+        if p is None:
+            return None
+        drop = cam.T[2, 3] + cam.base_height - z           # camera above that edge
+        if drop / max(math.hypot(p[0], p[1]), 1e-3) < math.tan(math.radians(
+                self.s.bottom_min_deg)):
+            return None
+        return p
 
     def _place(self, cam, pose, c):
         """Map (x, y) of a detected box's center, the same way the servo measures it:
@@ -1230,7 +1255,7 @@ class RestockCore:
         z = heights[min(max(int(level), 0), len(heights) - 1)]
         p = None
         if not bottom_cut:
-            p = G.point_at_height(cam, 0.5 * (x1 + x2), y2, z)
+            p = self._bottom_point(cam, 0.5 * (x1 + x2), y2, z)
         if p is None and not top_cut and not bottom_cut:
             sg = G.locate_box(cam, pose, c['box'], self.spec)
             return sg.x, sg.y

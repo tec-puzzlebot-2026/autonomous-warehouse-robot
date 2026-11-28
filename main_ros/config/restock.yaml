@@ -55,7 +55,7 @@ restock:
   # then squares up to the face with a RANSAC line on the LiDAR, reads the QR on the
   # front face and hands off to the pick code. sendero: the old Sendero + Align path.
   approach_mode: vision
-  servo_start_gap: 0.60      # m, Sendero only drives boxes farther than this (+0.4 m)
+  servo_start_gap: 0.45      # m, Sendero only drives boxes farther than this (+0.4 m)
   servo_stop_gap: 0.20       # m, fork tips -> face where the servo stops
   servo_max_v: 0.08          # m/s
   servo_max_w: 0.5           # rad/s
@@ -67,6 +67,8 @@ restock:
                              # servo_stop_gap stops the servo (a rack edge too)
   servo_log_s: 1.0           # s between "servo:" lines in manager.txt
   rack_square_max_deg: 15.0  # rack box: turn by the map's edge only if within this
+  bottom_min_deg: 12.0       # the bottom edge gives the distance only when the camera
+                             # looks down on it this steeply (not for a shelf box)
   servo_match_m: 0.40        # m, with several boxes in the image: ours is the one this
                              # close to where we track it (not the biggest one)
   # The front face is the one with the QR code (found by the QR reader even when it

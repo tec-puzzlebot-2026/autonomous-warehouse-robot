@@ -601,6 +601,28 @@ def test_vision_servo_finishes_on_the_lidar_when_the_camera_loses_the_box(tmp_pa
     assert any('lidar only' in t for t in ports.logs)
 
 
+def test_shelf_box_with_the_real_camera_and_a_sendero_leg_that_stops_short(tmp_path):
+    """The sim camera (pitched 17.5 deg, 23.5 cm up): a shelf box's bottom edge is almost
+    at camera height, so it gives no distance. Sendero stops 12 cm short and hangs; the
+    servo still takes over, finds the QR face and the box is delivered."""
+    box = box_on_rack('soriene')
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
+    ports.cam = G.Camera(528.4, 528.4, 320.0, 240.0, (0.0939, 0.0, 0.235, 0.0, 0.3054, 0.0))
+    ports.Tinv = np.linalg.inv(ports.cam.T)
+    plain = ports.navigate
+
+    def navigate(pose, profile):
+        if core.phase == 'APPROACH':
+            x, y, th = pose
+            ports.pose = [x - 0.12 * math.cos(th), y - 0.12 * math.sin(th), th]
+            return Handle(ports, 1e9)
+        return plain(pose, profile)
+    ports.navigate = navigate
+    run(core, ports)
+    assert any('visual servo takes over' in t for t in ports.logs), ports.logs[-12:]
+    assert core.done and box.state == 'dock', ports.logs[-12:]
+
+
 def test_vision_approach_ends_lost_when_the_box_leaves_the_image(tmp_path):
     box = box_against_left_wall('emezon')
     core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
