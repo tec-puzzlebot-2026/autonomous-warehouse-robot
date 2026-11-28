@@ -322,7 +322,8 @@ class ProgramManager(Node):
                 role=str(raw.get('role', '')),
                 hint=str(raw.get('hint', '')),
                 stage=str(raw.get('stage', 'core')),
-                with_previous=bool(raw.get('with_previous', False))))
+                with_previous=bool(raw.get('with_previous', False)),
+                off_in_restocking=bool(raw.get('off_in_restocking', False))))
             if raw.get('todo'):
                 steps[-1].hint = (f'This {self.mode} step is not configured yet '
                                   '(todo: true in program_manager.yaml). ' + steps[-1].hint)

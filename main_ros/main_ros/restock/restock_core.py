@@ -112,7 +112,7 @@ class RestockSettings:
     approach_mode: str = 'vision'
     # Sendero brings the robot this far (fork tips -> face) when the box is farther,
     # outside its costmap inflation; from there on only vision moves it.
-    servo_start_gap: float = 0.45      # m
+    servo_start_gap: float = 0.35      # m
     servo_stop_gap: float = 0.20       # m, fork tips -> face where the servo stops
     servo_max_v: float = 0.08          # m/s
     servo_max_w: float = 0.5           # rad/s
@@ -148,7 +148,8 @@ class RestockSettings:
     square_tol_deg: float = 3.0        # face this parallel (LiDAR RANSAC) before reading
     square_tries: int = 3
     realign_deg: float = 8.0           # face off by more: turn-drive-turn in front of it
-    center_tol: float = 0.02           # m, face center this close to the robot's axis
+    # m, face center this close to the robot's axis (pick_back accepts 18 mm)
+    center_tol: float = 0.012
     center_tries: int = 2              # side steps (turn 90 deg, drive, turn back)
     # A rack box is picked by its face toward the free floor (normal from the map):
     # the robot must look at it within rack_face_deg, else Sendero drives in front.
@@ -1164,10 +1165,9 @@ class RestockCore:
             how = 'odom'
         if gap is None:
             gap, how = sg.distance - self.s.robot_front_x, 'height?'
-        if level == 0:
-            fit = self.p.scan_face()
-            if fit is not None and abs(fit[0] - self.s.robot_front_x - gap) < 0.15:
-                gap, how = fit[0] - self.s.robot_front_x, 'lidar'
+        fit = self.p.scan_face()        # floor box, or a low shelf the LiDAR sees
+        if fit is not None and abs(fit[0] - self.s.robot_front_x - gap) < 0.15:
+            gap, how = fit[0] - self.s.robot_front_x, 'lidar'
         if how != 'odom':
             self.ph['ref'] = (gap, pose[0], pose[1])
         self.ph['det_t'] = t_det
@@ -1489,7 +1489,10 @@ class RestockCore:
         self.ph['settled'] = now - self.s.look_settle_s / 2
         box = self.box
         pose = self.p.slam_pose()
-        fit = self.p.scan_face() if box.level == 0 else None
+        fit = self.p.scan_face()
+        if fit is not None and box.level > 0 and face_x is not None and \
+                abs(fit[0] - face_x) > 0.12:
+            fit = None                  # the LiDAR sees something else (a rack post)
         if pose is None:
             self._goto('READ_QR')
             return

@@ -167,6 +167,8 @@ stale_process_patterns:
 #   role: explorer   -> restarted by RESET (Frontera's STOP is final)
 #   todo: true       -> not configured yet; bring-up stops here with the hint
 #   with_previous    -> started together with the step above (parallel start)
+#   off_in_restocking: true -> closed (or never started) when stage 4 begins: the
+#                       box detectors get the CPU (set false to keep it running)
 #   stage            -> core (default: started at bring-up, runs the whole time)
 #                       mapping    stage 1 only (Frontera; closed after stage 1)
 #                       quality    from stage 2 on (camera, ArUco, logos, landmark mapper)
@@ -280,6 +282,7 @@ steps:
 
   - name: aruco_detector
     stage: quality
+    off_in_restocking: true      # the markers are on the saved map already
     critical: false
     cmd: "ros2 run main_ros aruco_detector --ros-args -r __node:=aruco_detector --params-file {config_dir}/aruco_localization.yaml -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
     ready:
@@ -309,6 +312,7 @@ steps:
   # Puts every ArUco and logo the camera sees on the SLAM map (saved after mapping).
   - name: landmark_mapper
     stage: quality
+    off_in_restocking: true      # the drop zone is in the mission folder
     critical: false
     cmd: "ros2 run main_ros landmark_mapper --ros-args -p aruco_config:={config_dir}/{aruco_config} -p restock_config:={config_dir}/restock.yaml -p use_sim_time:={use_sim_time}"
     ready:
@@ -320,6 +324,7 @@ steps:
   - name: encoder_bridge
     modes: [sim]
     stage: restocking
+    off_in_restocking: true      # only feeds the EKF (off below)
     cmd: "ros2 run main_ros encoder_bridge --ros-args -p use_sim_time:={use_sim_time}"
     ready:
       - message: /VelocityEncR
@@ -328,6 +333,7 @@ steps:
   # The EKF on the markers measured while mapping (ekf_landmarks.yaml of the mission folder).
   - name: ekf
     stage: restocking
+    off_in_restocking: true      # needs aruco_detector; restocking runs on Planisferio
     critical: false
     cmd: "ros2 launch main_ros ekf_localization.launch.py start_aruco:=false map:={mission_dir}/ekf_landmarks.yaml aruco_config:={config_dir}/{aruco_config} {ekf_args}"
     ready:

@@ -160,6 +160,8 @@ class Step:
         with_previous: True = started together with the step before it instead
             of after it is ready (steps that do not need each other start in
             parallel); its readiness is still checked in order.
+        off_in_restocking: True = not needed in stage 4: closed (or never
+            started) when restocking begins, so the CPU goes to the box detectors.
     """
     name: str
     cmd: str = ''
@@ -170,6 +172,7 @@ class Step:
     hint: str = ''
     stage: str = 'core'
     with_previous: bool = False
+    off_in_restocking: bool = False
 
     @property
     def external(self):
@@ -689,6 +692,7 @@ class MissionCore:
 
     def _begin_restocking(self):
         self._retire_explorer()
+        self._retire_for_restocking()
         if self._route_only():                          # no camera, detectors or forklift
             self._event('Stage 4: route only (restock_mode: route_only)')
             self._start_restock()
@@ -733,6 +737,18 @@ class MissionCore:
             self._set(RESTOCK_PAUSED, f'{r.error} — S retries, X stops.')
             return
         self.detail = f'Stage 4 [{r.state} / {r.phase}]: {r.detail}'
+
+    def _retire_for_restocking(self):
+        """Close the steps restocking does not use (off_in_restocking)."""
+        off = [s for s in self.all_steps if s.off_in_restocking and s.name not in self.retired]
+        if not off:
+            return
+        self.retired |= {s.name for s in off}
+        running = [s for s in off if s.stage in self.started_stages and not s.external]
+        if running:
+            self.p.stop_steps(list(reversed(running)))
+        self._event('Not used while restocking, closed / not started: '
+                    + ', '.join(s.name for s in off))
 
     def _retire_explorer(self):
         """Close Frontera for good (stages 2-4 do not explore)."""

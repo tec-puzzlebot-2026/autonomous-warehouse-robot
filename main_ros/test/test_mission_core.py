@@ -541,3 +541,26 @@ def test_with_previous_steps_start_in_parallel():
     run(core, p, 10)
     assert core.state == mc.READY
     assert sum(1 for e in core.events if 'in parallel' in e[1]) == 2
+
+
+def test_steps_off_in_restocking_are_closed_or_never_started_in_stage_4():
+    steps = [mc.Step(s.name, s.cmd, s.ready, s.timeout, s.critical, s.role, s.hint, s.stage,
+                     s.with_previous, off_in_restocking=s.name in ('landmark_mapper', 'ekf'))
+             for s in STEPS]
+    p = FakePorts()
+    core = mc.MissionCore(steps, p)
+    assert core.command('S')[0]
+    run(core, p, 10)
+    map_stage_1(core, p)
+    assert core.command('S')[0]                 # stage 2: the landmark mapper runs
+    run(core, p, 6)
+    assert 'landmark_mapper' in p.running, core.detail
+    core.command('F')
+    run(core, p, 6)
+    core.command('S')                          # stage 3
+    run(core, p, 2)
+    core.command('S')                          # stage 4
+    run(core, p, 6)
+    assert core.state == mc.RESTOCKING, core.detail
+    assert 'landmark_mapper' not in p.running and 'ekf' not in p.running
+    assert {'camera', 'forklift'} <= set(p.running)
