@@ -623,6 +623,24 @@ def test_shelf_box_with_the_real_camera_and_a_sendero_leg_that_stops_short(tmp_p
     assert core.done and box.state == 'dock', ports.logs[-12:]
 
 
+def test_no_box_detector_runs_while_sendero_drives_to_the_chosen_box(tmp_path):
+    box = box_against_left_wall('emezon')
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(
+        **dict(VISION, servo_start_gap=0.3)))
+    plain = ports.navigate
+    seen = []
+
+    def navigate(pose, profile):
+        if core.phase == 'APPROACH':
+            seen.append({k: ports.enabled.get(k) for k in ('box_far', 'box_target', 'qr')})
+        return plain(pose, profile)
+    ports.navigate = navigate
+    run(core, ports)
+    assert seen, 'no Sendero leg to the box in this test'
+    assert all(not any(v.values()) for v in seen), seen
+    assert core.done and box.state == 'dock', ports.logs[-12:]
+
+
 def test_vision_approach_ends_lost_when_the_box_leaves_the_image(tmp_path):
     box = box_against_left_wall('emezon')
     core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))

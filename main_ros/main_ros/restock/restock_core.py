@@ -142,6 +142,11 @@ class RestockSettings:
     front_tol_m: float = 0.04
     front_max_moves: int = 2
     front_look_s: float = 3.0
+    # True: no box detector runs while Sendero drives to the chosen box (no other box
+    # on the way can distract it); the servo starts at the Sendero goal (within
+    # servo_handoff_goal_m), when Sendero ends, or after servo_handoff_still_s still.
+    approach_vision_off: bool = True
+    servo_handoff_goal_m: float = 0.06
     servo_handoff_margin: float = 0.25  # m: servo takes over at servo_start_gap + this
     servo_handoff_still_s: float = 4.0  # or when Sendero has not moved the robot this long
     servo_timeout_s: float = 90.0
@@ -567,8 +572,10 @@ class RestockCore:
         for v in VISION:
             self.p.enable(v, False)
 
-    def _vision(self, *on):
-        if self.s.boxes_always_on and self.world is not None:
+    def _vision(self, *on, quiet=False):
+        """Switch the detectors: only `on` run. quiet: none at all, not even the
+        always-on far detector (the Sendero leg to a chosen box)."""
+        if self.s.boxes_always_on and self.world is not None and not quiet:
             on = tuple(on) + ('box_far',)
         for v in VISION:
             self.p.enable(v, v in on)
@@ -1069,15 +1076,16 @@ class RestockCore:
             self._box_end('failed', 'no reachable pose in front of the box')
             return
         self.detail = f'{box.id}: driving near the box (Sendero), then vision'
-        self.ph.update(still_pose=None, still_since=None)
+        self.ph.update(still_pose=None, still_since=None, goal=target)
+        if self.s.approach_vision_off:
+            # The box is chosen: no detector while Sendero drives there, so no other
+            # box seen on the way can distract the robot. The servo switches them on.
+            self._vision(quiet=True)
 
         def nav_failed(reason):
-            if self._box_in_view(self.p.now()) is not None:
-                self._event(f'{box.id}: Sendero stopped short ({reason}) but the box is in '
-                            f'view: visual servo from here')
-                self._goto('SERVO')
-            else:
-                self._box_end('failed', reason)
+            self._event(f'{box.id}: Sendero stopped short ({reason}): visual servo from '
+                        f'here')
+            self._goto('SERVO')
         self._nav(target, self.s.profile_patrol, lambda: self._goto('SERVO'),
                   nav_failed, f'{box.id} approach')
 
@@ -1085,7 +1093,7 @@ class RestockCore:
         """While Sendero drives toward the box: hand over to the visual servo as soon as
         the camera has the box close enough, or when the robot has stood still with the
         box in view (Sendero turning in place or hanging at its goal never ends the leg)."""
-        seen = self._box_in_view(now)
+        seen = None if self.s.approach_vision_off else self._box_in_view(now)
         pose = self.p.slam_pose()
         if pose is None:
             return
@@ -1096,13 +1104,18 @@ class RestockCore:
             ph['still_pose'], ph['still_since'] = pose, now
         still = now - ph['still_since'] >= self.s.servo_handoff_still_s
         why = None
-        if seen is None:
+        goal = ph.get('goal')
+        if goal is not None and math.hypot(pose[0] - goal[0], pose[1] - goal[1]) <= \
+                self.s.servo_handoff_goal_m and abs(wrap(pose[2] - goal[2])) <= 0.3:
+            why = f'at the Sendero goal (within {100 * self.s.servo_handoff_goal_m:.0f} cm)'
+        elif seen is None:
             if not still:
                 return
             # Sendero stands still and the camera has no match: do not wait for ever,
             # the servo turns toward where the box is tracked and looks again.
-            why = (f'robot still for {self.s.servo_handoff_still_s:.0f} s, box not matched in '
-                   f'the image ({ph.get("pick_why", "?")})')
+            why = (f'robot still for {self.s.servo_handoff_still_s:.0f} s'
+                   + ('' if self.s.approach_vision_off else
+                      f', box not matched in the image ({ph.get("pick_why", "?")})'))
         elif seen[0] <= self.s.servo_start_gap + self.s.servo_handoff_margin:
             why = f'box {100 * seen[0]:.0f} cm ahead'
         elif still:
@@ -1184,10 +1197,13 @@ class RestockCore:
         box = self.box
         why = []
         for src, stream in (('near', 'box_target'), ('far', 'box_far')):
-            msgs = [(t, d) for t, d in self.p.messages(stream, since)
-                    if d.get('found') or d.get('all')]
+            every = self.p.messages(stream, since)
+            msgs = [(t, d) for t, d in every if d.get('found') or d.get('all')]
             if not msgs:
-                why.append(f'{src}: no box in the image')
+                dr = every[-1][1].get('dropped') if every else None
+                why.append(f'{src}: no box in the image'
+                           + (f' {self._dropped_text(dr)}' if dr else '')
+                           + ('' if every else ' (no frames: detector off or slow)'))
                 continue
             t, d = msgs[-1]
             frame = d.get('frame') or [2 * cam.cx, 2 * cam.cy]
@@ -1240,6 +1256,12 @@ class RestockCore:
                 self.s.bottom_min_deg)):
             return None
         return p
+
+    @staticmethod
+    def _dropped_text(dr):
+        """The detector's own reasons for a frame without a box, short."""
+        parts = [f'{k} {v}' for k, v in dr.items() if v not in (0, 0.0, None)]
+        return '(' + ', '.join(parts) + ')' if parts else '(model found nothing)'
 
     def _place(self, cam, pose, c):
         """Map (x, y) of a detected box's center, the same way the servo measures it:
@@ -1310,7 +1332,9 @@ class RestockCore:
             w = 0.0
             if pose is not None and now - ph['seen'] <= st.servo_lost_s:
                 rel = G.relative(pose, (box.x, box.y, 0.0))
-                w = self._servo_w(math.atan2(rel[1], rel[0]))
+                b = math.atan2(rel[1], rel[0])
+                # only a clear miss: the tracked spot is rough, small turns just wobble
+                w = self._servo_w(b) if abs(b) > math.radians(8.0) else 0.0
             self.p.send_velocity(0.0, w)
             self._servo_log(now, None, None, 'none: ' + ph.get('pick_why', '?'), 0.0, w, guard)
             if now - ph['seen'] > st.servo_lost_s:

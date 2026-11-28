@@ -151,12 +151,13 @@ class BoxTargetNode(Node):
             self.get_logger().error(str(e), throttle_duration_sec=5.0)
             return
         t0 = time.perf_counter()
+        self.det.dropped = {}
         target = self.det.detect(frame)
         ms = 1e3 * (time.perf_counter() - t0)
 
         stamp = msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec
         out = {"found": target is not None, "stamp": stamp, "ms": round(ms, 1), "n_det": self.det.n_det,
-               "all": self.det.all_boxes}
+               "all": self.det.all_boxes, "dropped": self.det.dropped}
         if target is not None:
             W = frame.shape[1]
             out.update({k: v for k, v in target.items() if k != "polygon"})

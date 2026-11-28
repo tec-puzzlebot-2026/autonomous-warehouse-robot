@@ -346,6 +346,7 @@ class NearBoxDetector:
         self.prev = None
         self.timing = {}
         self.n_det = 0
+        self.dropped = {}            # why detections of the last frame were dropped
         self.all_boxes = []          # every box above min_size_px: [x1, y1, x2, y2, conf]
 
     def detect(self, frame):
@@ -373,16 +374,26 @@ class NearBoxDetector:
 
     def _gate(self, frame, dets):
         """Only confident detections that look like a carton (conf, colour gate)."""
+        n0 = len(dets)
+        best = max((float(d["conf"]) for d in dets), default=0.0)
         dets = [d for d in dets if float(d["conf"]) >= float(self.s["conf"])]
+        n1 = len(dets)
         need = float(self.s.get("min_color_fraction", 0.0))
         if need > 0:
-            dets = [d for d in dets if color_fraction(frame, d["box"], self.s["hsv_lower"],
-                                                      self.s["hsv_upper"]) >= need]
+            fr = [(d, color_fraction(frame, d["box"], self.s["hsv_lower"], self.s["hsv_upper"]))
+                  for d in dets]
+            dets = [d for d, f in fr if f >= need]
+        dropped = {"raw": n0, "low_conf": n0 - n1, "colour": n1 - len(dets),
+                   "best_conf": round(best, 3)}
+        if need > 0 and fr and not dets:
+            dropped["best_colour"] = round(max(f for _, f in fr), 3)
+        self.dropped = dropped
         return dets
 
     def _keep_all(self, dets):
         """Every detection big enough (the far detector reports them all, nearest first)."""
         big = [d for d in dets if box_size(d["box"]) >= self.s["min_size_px"]]
+        self.dropped = dict(getattr(self, "dropped", {}), too_small=len(dets) - len(big))
         big.sort(key=lambda d: -box_size(d["box"]))
         self.all_boxes = [[round(float(v), 1) for v in d["box"]] + [round(float(d["conf"]), 3)]
                           for d in big[:10]]
