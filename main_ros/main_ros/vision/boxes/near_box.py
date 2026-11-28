@@ -347,6 +347,7 @@ class NearBoxDetector:
         self.timing = {}
         self.n_det = 0
         self.dropped = {}            # why detections of the last frame were dropped
+        self.weak_boxes = []         # confident ones the colour gate dropped
         self.all_boxes = []          # every box above min_size_px: [x1, y1, x2, y2, conf]
 
     def detect(self, frame):
@@ -375,6 +376,7 @@ class NearBoxDetector:
     def _gate(self, frame, dets):
         """Only confident detections that look like a carton (conf, colour gate)."""
         n0 = len(dets)
+        self.weak_boxes = []
         best = max((float(d["conf"]) for d in dets), default=0.0)
         dets = [d for d in dets if float(d["conf"]) >= float(self.s["conf"])]
         n1 = len(dets)
@@ -383,6 +385,12 @@ class NearBoxDetector:
             fr = [(d, color_fraction(frame, d["box"], self.s["hsv_lower"], self.s["hsv_upper"]))
                   for d in dets]
             dets = [d for d, f in fr if f >= need]
+            # confident but not carton-coloured enough (shade, a slant): not reported as
+            # boxes, but listed apart, so a node already tracking a box can still use
+            # one in the right place
+            self.weak_boxes = [[round(float(v), 1) for v in d["box"]]
+                               + [round(float(d["conf"]), 3), round(float(f), 3)]
+                               for d, f in fr if f < need][:5]
         dropped = {"raw": n0, "low_conf": n0 - n1, "colour": n1 - len(dets),
                    "best_conf": round(best, 3)}
         if need > 0 and fr and not dets:

@@ -127,6 +127,8 @@ class RestockSettings:
     rack_square_max_deg: float = 15.0  # rack box: turn by the map's edge only if this close
     # A detection is our box if it lands this close to where we track it on the map.
     servo_match_m: float = 0.40
+    # a detection the colour gate dropped counts only this close to the tracked box
+    servo_match_weak_m: float = 0.15
     # The bottom edge gives the distance only if the camera looks down on it at least
     # this steeply; else the box's height in pixels does.
     bottom_min_deg: float = 12.0
@@ -138,6 +140,9 @@ class RestockSettings:
     # Close up with no detection: drive on the LiDAR if it sees something straight
     # ahead within this of where the box should be (by odometry since the last view).
     servo_blind_tol: float = 0.10
+    # Box lost from the image: back off this far and look again (this many times).
+    servo_backoff_m: float = 0.20
+    servo_backoff_tries: int = 1
     front_tol_deg: float = 10.0
     front_tol_m: float = 0.04
     front_max_moves: int = 2
@@ -1131,11 +1136,13 @@ class RestockCore:
         self._event(f'{self.box.id}: {why}: Sendero leg done, visual servo takes over')
         self._goto('SERVO')
 
-    def _enter_SERVO(self, front_ok=False, moves=0):
+    def _enter_SERVO(self, front_ok=False, moves=0, backoffs=0, ref_gap=None):
         self._vision('box_target', 'box_far', 'qr')
-        self.ph.update(t0=self.p.now(), seen=self.p.now(), ref=None, poses=[],
+        pose = self.p.slam_pose()
+        ref = None if ref_gap is None or pose is None else (ref_gap, pose[0], pose[1])
+        self.ph.update(t0=self.p.now(), seen=self.p.now(), ref=ref, poses=[],
                        target_heading=None, det_used=None, front_ok=front_ok, moves=moves,
-                       front_wait=None)
+                       front_wait=None, backoffs=backoffs)
         self.detail = f'{self.box.id}: visual servo to the box'
 
     def _box_in_view(self, now):
@@ -1198,7 +1205,8 @@ class RestockCore:
         why = []
         for src, stream in (('near', 'box_target'), ('far', 'box_far')):
             every = self.p.messages(stream, since)
-            msgs = [(t, d) for t, d in every if d.get('found') or d.get('all')]
+            msgs = [(t, d) for t, d in every
+                    if d.get('found') or d.get('all') or (box is not None and d.get('weak'))]
             if not msgs:
                 dr = every[-1][1].get('dropped') if every else None
                 why.append(f'{src}: no box in the image'
@@ -1220,6 +1228,13 @@ class RestockCore:
                                           'left': b[0] <= 2, 'right': b[2] >= frame[0] - 2}})
             if box is None:
                 return (src, t, cands[0]) if cands else None
+            for b in d.get('weak') or []:
+                # confident, but failed the carton-colour gate (shade, slant): good enough
+                # for the box we already track if it sits right where we expect it
+                b = [float(v) for v in b[:4]]
+                cands.append({'box': b, 'frame': frame, 'weak': True,
+                              'touches': {'top': b[1] <= 2, 'bottom': b[3] >= frame[1] - 2,
+                                          'left': b[0] <= 2, 'right': b[2] >= frame[0] - 2}})
             rel = G.relative(pose, (box.x, box.y, 0.0))
             want = math.atan2(rel[1], rel[0])           # where we track it, as a bearing
             rng = max(math.hypot(rel[0], rel[1]), 0.3)
@@ -1235,10 +1250,12 @@ class RestockCore:
                     r = math.hypot(where[0] - pose[0], where[1] - pose[1])
                     if abs(r - rng) > max(0.5, 0.5 * rng):
                         continue                        # same direction, other distance
+                if c.get('weak') and err > self.s.servo_match_weak_m:
+                    continue
                 if best is None or err < best[0]:
                     best = (err, c)
             if best is not None and best[0] <= self.s.servo_match_m:
-                return src, t, best[1]
+                return (src + ('-weak' if best[1].get('weak') else '')), t, best[1]
             why.append(f'{src}: {len(cands)} box(es), nearest {100 * best[0]:.0f} cm from ours'
                        if best else f'{src}: none')
         self.ph['pick_why'] = '; '.join(why) or 'no detections'
@@ -1300,14 +1317,15 @@ class RestockCore:
         seen = self._box_in_view(now)
         ahead = self.p.scan_ahead(st.servo_guard_half_width)
         guard = None if ahead is None else ahead - st.robot_front_x
-        if seen is None and ph.get('front_wait') is not None and not ph['front_ok']:
+        if seen is None and ph.get('front_wait') is not None and not ph['front_ok'] \
+                and ph['moves'] == 0:
             # stopped close to the box, looking for its QR code: no detection needed
             self.p.send_velocity(0.0, 0.0)
             ph['seen'] = now
             self._front_check(now, pose)
             return
-        if seen is None and ph['front_ok'] and guard is not None and pose is not None \
-                and ph.get('ref') is not None:
+        if seen is None and (ph['front_ok'] or ph['moves'] > 0) and guard is not None \
+                and pose is not None and ph.get('ref') is not None:
             # Close up the detectors can lose the box (cut by the image, hidden by the
             # rack): the LiDAR still sees what is straight ahead where the box should
             # be, so finish the last centimetres on it.
@@ -1339,6 +1357,21 @@ class RestockCore:
             self._servo_log(now, None, None, 'none: ' + ph.get('pick_why', '?'), 0.0, w, guard)
             if now - ph['seen'] > st.servo_lost_s:
                 self.p.send_velocity(0.0, 0.0)
+                if ph['backoffs'] < st.servo_backoff_tries:
+                    # The detectors see boxes best from a bit farther: back off, look again
+                    self._event(f'{box.id}: box not in the image: backing off '
+                                f'{100 * st.servo_backoff_m:.0f} cm to look again')
+                    n, ok, mv = ph['backoffs'] + 1, ph['front_ok'], ph['moves']
+                    ref = ph.get('ref')
+                    gap = None
+                    if ref is not None and pose is not None:
+                        gap = ref[0] - math.hypot(pose[0] - ref[1], pose[1] - ref[2])
+                        gap += st.servo_backoff_m
+                    self._await(self.p.drive_straight(-st.servo_backoff_m), st.drive_timeout_s,
+                                lambda: self._goto('SERVO', front_ok=ok, moves=mv, backoffs=n,
+                                                   ref_gap=gap),
+                                lambda r: self._box_end('failed', r), 'servo: back off')
+                    return
                 self._box_end('lost', 'the box left the image during the visual servo')
             return
         ph['seen'] = now
@@ -1445,7 +1478,10 @@ class RestockCore:
         self._event(f'{box.id}: the QR face is {math.degrees(err):+.0f} deg / '
                     f'{100 * off:+.0f} cm off: moving in front of it')
         moves = ph['moves'] + 1
-        self._move_to(pose, px, py, heading, lambda: self._goto('SERVO', moves=moves),
+        # Once in front of the QR face, the robot goes straight in: by construction the
+        # face is servo_front_gap ahead (the LiDAR finishes if the camera loses the box).
+        self._move_to(pose, px, py, heading,
+                      lambda: self._goto('SERVO', moves=moves, ref_gap=st.servo_front_gap),
                       'front face')
 
     def _move_to(self, pose, px, py, heading, ok, what):

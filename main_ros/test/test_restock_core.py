@@ -575,7 +575,6 @@ def test_vision_servo_moves_in_front_of_the_qr_face(tmp_path):
     core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
     run(core, ports, stop_when=lambda: core.phase == 'READ_QR')
     assert any('moving in front of it' in t for t in ports.logs), ports.logs[-12:]
-    assert any('in front of the QR face' in t for t in ports.logs)
     assert abs(wrap(ports.pose[2] - (box.yaw + math.pi))) < math.radians(4)
     run_on(core, ports)
     assert core.done and box.state == 'dock' and core.per_company()['soriene'] == 1
@@ -639,6 +638,42 @@ def test_no_box_detector_runs_while_sendero_drives_to_the_chosen_box(tmp_path):
     assert seen, 'no Sendero leg to the box in this test'
     assert all(not any(v.values()) for v in seen), seen
     assert core.done and box.state == 'dock', ports.logs[-12:]
+
+
+def test_after_moving_in_front_of_the_qr_face_the_lidar_brings_it_in_blind(tmp_path):
+    """The detectors miss the box at mid range (seen in the sim): after the move in front
+    of the QR face the robot still goes straight in on the LiDAR and picks the box."""
+    box = box_on_rack('soriene')
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
+    plain = ports.messages
+
+    def messages(stream, since):
+        out = plain(stream, since)
+        moved = any('moving in front of it' in t for t in ports.logs)
+        if moved and core.phase == 'SERVO' and stream in ('box_target', 'box_far'):
+            return [(t, {'found': False, 'stamp': t}) for t, _ in out]
+        return out
+    ports.messages = messages
+    run(core, ports)
+    assert any('moving in front of it' in t for t in ports.logs), ports.logs[-12:]
+    assert any('the camera lost it' in t for t in ports.logs), ports.logs[-12:]
+    assert core.done and box.state == 'dock', ports.logs[-12:]
+
+
+def test_a_box_dropped_by_the_colour_gate_still_counts_where_we_track_it(tmp_path):
+    box = box_against_left_wall('emezon')
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
+    ports.pose = [box.x + 0.7, box.y, math.pi]
+    bb = ports._project(box)
+    core.box = rc.Box('box_01', box.x, box.y, 0)
+    core.ph = {}
+    weak = {'found': False, 'all': [], 'weak': [list(bb) + [0.8, 0.0]], 'frame': [640, 480]}
+    ports.messages = lambda stream, since: ([(ports.t, weak)] if stream == 'box_target'
+                                            else [])
+    src, t, d = core._pick_detection(ports.t - 0.6, ports.camera(), tuple(ports.pose))
+    assert src == 'near-weak'
+    core.box = rc.Box('box_01', box.x, box.y + 0.5, 0)      # tracked elsewhere: not ours
+    assert core._pick_detection(ports.t - 0.6, ports.camera(), tuple(ports.pose)) is None
 
 
 def test_vision_approach_ends_lost_when_the_box_leaves_the_image(tmp_path):

@@ -157,7 +157,8 @@ class BoxTargetNode(Node):
 
         stamp = msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec
         out = {"found": target is not None, "stamp": stamp, "ms": round(ms, 1), "n_det": self.det.n_det,
-               "all": self.det.all_boxes, "dropped": self.det.dropped}
+               "all": self.det.all_boxes, "dropped": self.det.dropped,
+               "weak": getattr(self.det, "weak_boxes", [])}
         if target is not None:
             W = frame.shape[1]
             out.update({k: v for k, v in target.items() if k != "polygon"})
