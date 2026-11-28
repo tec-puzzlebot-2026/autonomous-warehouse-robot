@@ -104,3 +104,15 @@ def test_quad_normal_yaw_from_a_qr_codes_corners():
         err = (got - yaw + math.pi) % (2 * math.pi) - math.pi
         assert abs(err) < math.radians(1.0), (deg, math.degrees(got))
     assert G.quad_normal_yaw(cam, [[0, 0], [1, 1]]) is None
+
+
+def test_small_qr_codes_decode_with_the_enlarged_retry():
+    """A 55 px code (about 2 px per module): the classic detector alone misses it, the
+    detector chain with the 2x retry reads it."""
+    import cv2
+    from main_ros.vision.qr.decode import decode_qr, make_detectors
+    q = cv2.QRCodeEncoder.create().encode('EMEZON-03')
+    img = np.full((480, 640), 200, np.uint8)
+    img[200:255, 300:355] = cv2.resize(q, (55, 55), interpolation=cv2.INTER_AREA)
+    bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    assert [c['raw'] for c in decode_qr(bgr, make_detectors())] == ['EMEZON-03']

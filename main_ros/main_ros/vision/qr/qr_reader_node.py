@@ -31,7 +31,6 @@ Parameters  enabled (default false: only on while a box is inspected), max_rate_
 import json
 import time
 
-import cv2
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
@@ -40,7 +39,7 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
 
 from main_ros.vision.boxes.box_target_node import image_to_bgr
-from main_ros.vision.qr.decode import decode_qr, load_companies, locate_qr
+from main_ros.vision.qr.decode import decode_qr, load_companies, locate_qr, make_detectors
 
 
 class QrReaderNode(Node):
@@ -60,7 +59,7 @@ class QrReaderNode(Node):
                 from ament_index_python.packages import get_package_share_directory
                 table = f"{get_package_share_directory('main_ros')}/config/qr_companies.yaml"
             self.companies = load_companies(table)
-        self.detector = cv2.QRCodeDetector()
+        self.detector = make_detectors()            # ArUco-based first, then classic
         self.last_t = 0.0
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                          history=HistoryPolicy.KEEP_LAST)

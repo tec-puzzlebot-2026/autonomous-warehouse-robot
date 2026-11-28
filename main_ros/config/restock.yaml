@@ -78,14 +78,20 @@ restock:
   # (turn - drive - turn), then servos straight in. No code seen in front_look_s:
   # the face in front of the robot is taken.
   servo_front_gap: 0.45      # m, fork tips -> face
-  front_tol_deg: 10.0
-  front_tol_m: 0.04
-  front_max_moves: 2
+  front_tol_deg: 4.0
+  front_tol_m: 0.015
+  front_max_moves: 3
   front_look_s: 3.0          # s
   servo_backoff_m: 0.20      # m, box lost from the image: back off this far and look
   servo_backoff_tries: 1     # again (the detectors see boxes best from a bit farther)
   servo_match_weak_m: 0.15   # m, a detection the colour gate dropped still counts for
                              # the tracked box if it is this close to it
+  # The LiDAR is 20 cm up, the boxes 12 cm tall: it does not see them. false: the
+  # box face (distance, angle) comes from the camera (RANSAC on the bottom edge of
+  # the box's outline); the LiDAR only guards the body: anything servo_guard_stop
+  # ahead of the fork tips stops the servo.
+  lidar_sees_boxes: false
+  servo_guard_stop: 0.12     # m
   servo_blind_tol: 0.10      # m, close up with no detection: drive on the LiDAR if it
                              # sees something this close to where the box should be
   approach_vision_off: true  # no box detector while Sendero drives to the chosen box

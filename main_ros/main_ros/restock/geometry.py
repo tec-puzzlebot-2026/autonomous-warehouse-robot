@@ -412,6 +412,40 @@ def ransac_line(points, iterations=100, tol=0.01, min_inliers=6, seed=0):
     return c, vt[0], best
 
 
+def face_from_mask(cam, polygon, frame_wh, z_floor, step=4, tol=0.008):
+    """Box face in front of the robot from the camera alone: (distance, yaw_error) as
+    face_from_scan gives, or None.
+
+    The near model's outline (polygon) of the box: its lowest pixel in every column is
+    the bottom edge of the faces the camera sees. Each such pixel is put on the plane
+    of the box's bottom (z_floor above the floor, known from its level), and a RANSAC
+    line through those points is the face (the longest one when two faces show).
+    For a robot whose LiDAR is above the boxes.
+    """
+    import cv2
+    pts = np.asarray(polygon, dtype=np.float32).reshape(-1, 2)
+    if pts.shape[0] < 3:
+        return None
+    w, h = int(frame_wh[0]), int(frame_wh[1])
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mask, [np.round(pts).astype(np.int32).reshape(-1, 1, 2)], 255)
+    cols = np.nonzero(mask.any(axis=0))[0]
+    if len(cols) < 6:
+        return None
+    u0, u1 = int(cols[0]), int(cols[-1])
+    out = []
+    for u in range(u0 + step, u1 - step + 1, step):       # not the outline's own corners
+        rows = np.nonzero(mask[:, u])[0]
+        if not len(rows) or rows[-1] >= h - 2 or u <= 2 or u >= w - 3:
+            continue                                     # cut by the image: no edge there
+        p = point_at_height(cam, float(u), float(rows[-1]) + 0.5, z_floor)
+        if p is not None:
+            out.append(p)
+    if len(out) < 6:
+        return None
+    return face_from_scan(out, max_range=3.0, half_width=1.0, tol=tol)
+
+
 def face_from_scan(points_base, max_range=0.6, half_width=0.09, tol=0.01):
     """Box face in front of the robot from LiDAR points in base_link.
 

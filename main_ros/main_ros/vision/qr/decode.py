@@ -43,7 +43,21 @@ def _decode(gray, detector):
     return found
 
 
-def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_retry=True):
+def make_detectors():
+    """QR detectors to try, best first: OpenCV's ArUco-based one (more robust to small,
+    blurred or slanted codes, OpenCV >= 4.8) and the classic one."""
+    out = []
+    if hasattr(cv2, 'QRCodeDetectorAruco'):
+        try:
+            out.append(cv2.QRCodeDetectorAruco())
+        except cv2.error:
+            pass
+    out.append(cv2.QRCodeDetector())
+    return out
+
+
+def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_retry=True,
+              retry_upscale=2.0):
     """All QR codes in a BGR frame -> [{'text', 'raw', 'corners'}] in frame pixels.
 
     raw: what the QR says. text: its company when `companies` is given (codes not in
@@ -51,13 +65,26 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
     (after the company lookup) are reported.
     """
     global _CLAHE
-    img = frame if upscale == 1.0 else cv2.resize(frame, None, fx=upscale, fy=upscale)
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
-    found = _decode(gray, detector)
-    if not found and contrast_retry:
-        if _CLAHE is None:
-            _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        found = _decode(_CLAHE.apply(gray), detector)
+    detectors = detector if isinstance(detector, (list, tuple)) else [detector]
+    gray0 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    found = []
+    # Each detector, at the given scale, then contrast-equalized, then enlarged (a
+    # small code's modules are only 2-3 px wide: twice the size decodes much better).
+    scales = [upscale] + ([upscale * retry_upscale] if retry_upscale > 1.0 else [])
+    for scale in scales:
+        gray = gray0 if scale == 1.0 else cv2.resize(
+            gray0, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        for det in detectors:
+            found = _decode(gray, det)
+            if not found and contrast_retry:
+                if _CLAHE is None:
+                    _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                found = _decode(_CLAHE.apply(gray), det)
+            if found:
+                break
+        if found:
+            upscale = scale
+            break
     out = []
     for raw, pts in found:
         text = raw
@@ -77,6 +104,12 @@ def locate_qr(frame, detector):
     """Corners [[u, v] x 4] of every QR pattern in a BGR frame, decoded or not (a code
     seen at a slant may not decode but is still found): where the front face is."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    if isinstance(detector, (list, tuple)):
+        for det in detector:
+            out = locate_qr(gray, det)
+            if out:
+                return out
+        return []
     try:
         ok, points = detector.detectMulti(gray)
     except cv2.error:

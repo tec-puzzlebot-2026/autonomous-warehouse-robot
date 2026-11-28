@@ -141,12 +141,19 @@ class RestockSettings:
     # Close up with no detection: drive on the LiDAR if it sees something straight
     # ahead within this of where the box should be (by odometry since the last view).
     servo_blind_tol: float = 0.10
+    # The LiDAR is 20 cm up and the boxes are 12 cm tall: it does not see them (what it
+    # sees ahead is the rack or the wall behind). False: the box face (distance and
+    # angle) comes from the camera, a RANSAC line on the bottom edge of the box's
+    # outline; the LiDAR only guards the body (stop when anything is servo_guard_stop
+    # ahead of the fork tips, whatever the camera says).
+    lidar_sees_boxes: bool = False
+    servo_guard_stop: float = 0.12
     # Box lost from the image: back off this far and look again (this many times).
     servo_backoff_m: float = 0.20
     servo_backoff_tries: int = 1
-    front_tol_deg: float = 10.0
-    front_tol_m: float = 0.04
-    front_max_moves: int = 2
+    front_tol_deg: float = 4.0
+    front_tol_m: float = 0.015
+    front_max_moves: int = 3
     front_look_s: float = 3.0
     # True: no box detector runs while Sendero drives to the chosen box (no other box
     # on the way can distract it); the servo starts at the Sendero goal (within
@@ -1186,9 +1193,10 @@ class RestockCore:
             how = 'odom'
         if gap is None:
             gap, how = sg.distance - self.s.robot_front_x, 'height?'
-        fit = self.p.scan_face()        # floor box, or a low shelf the LiDAR sees
+        fit = self._face_fit()        # LiDAR, or the camera's outline of the box
         if fit is not None and abs(fit[0] - self.s.robot_front_x - gap) < 0.15:
-            gap, how = fit[0] - self.s.robot_front_x, 'lidar'
+            gap, how = fit[0] - self.s.robot_front_x, ('lidar' if self.s.lidar_sees_boxes
+                                                       else 'mask')
         if how != 'odom':
             self.ph['ref'] = (gap, pose[0], pose[1])
         self.ph['det_t'] = t_det
@@ -1262,6 +1270,32 @@ class RestockCore:
         self.ph['pick_why'] = '; '.join(why) or 'no detections'
         return None
 
+    def _face_fit(self):
+        """(distance along x, yaw error) of the box face in front of the robot, or None.
+        LiDAR (RANSAC on the scan) when it is low enough to see the boxes
+        (lidar_sees_boxes), else the camera: RANSAC on the bottom edge of the near
+        model's outline of the box, put on the plane of the box's bottom."""
+        if self.s.lidar_sees_boxes:
+            return self.p.scan_face()
+        cam, pose = self.p.camera(), self.p.slam_pose()
+        if cam is None or pose is None:
+            return None
+        msgs = [d for t, d in self.p.messages('box_target', self.p.now() - 0.6)
+                if d.get('found') and d.get('polygon')]
+        if not msgs:
+            return None
+        d = msgs[-1]
+        if self.box is not None:                     # only the outline of our box
+            where = self._place(cam, pose, d)
+            if where is not None and math.hypot(where[0] - self.box.x,
+                                                where[1] - self.box.y) > self.s.servo_match_m:
+                return None
+        level = self.box.level if self.box is not None else 0
+        heights = self.spec.level_heights
+        z = heights[min(max(int(level), 0), len(heights) - 1)]
+        frame = d.get('frame') or [2 * cam.cx, 2 * cam.cy]
+        return G.face_from_mask(cam, d['polygon'], frame, z)
+
     def _bottom_point(self, cam, u, v, z):
         """base_link (x, y) of a box's bottom edge at height z, or None when that edge
         is too close to the camera's own height to give a distance: a shelf box's
@@ -1325,25 +1359,35 @@ class RestockCore:
             ph['seen'] = now
             self._front_check(now, pose)
             return
-        if seen is None and (ph['front_ok'] or ph['moves'] > 0) and guard is not None \
-                and pose is not None and ph.get('ref') is not None:
+        if seen is None and (ph['front_ok'] or ph['moves'] > 0) and pose is not None \
+                and ph.get('ref') is not None:
             # Close up the detectors can lose the box (cut by the image, hidden by the
-            # rack): the LiDAR still sees what is straight ahead where the box should
-            # be, so finish the last centimetres on it.
+            # rack): finish the last centimetres straight ahead on the LiDAR (if it sees
+            # boxes) or on odometry from the last measured distance.
             ref = ph['ref']
             expect = ref[0] - math.hypot(pose[0] - ref[1], pose[1] - ref[2])
-            if abs(guard - expect) < st.servo_blind_tol and expect < st.servo_front_gap + 0.1:
+            dist, src = None, None
+            if st.lidar_sees_boxes and guard is not None and \
+                    abs(guard - expect) < st.servo_blind_tol:
+                dist, src = guard, 'LiDAR'
+            elif not st.lidar_sees_boxes:
+                dist, src = expect, 'odometry'
+            if dist is not None and expect < st.servo_front_gap + 0.1:
                 ph['seen'] = now
-                if guard <= st.servo_stop_gap:
+                body = guard is not None and guard <= st.servo_guard_stop
+                if dist <= st.servo_stop_gap or body:
                     self.p.send_velocity(0.0, 0.0)
-                    self._event(f'{box.id}: in front of the box ({100 * guard:.0f} cm by '
-                                f'LiDAR, the camera lost it), level {box.level}; squaring up')
-                    self._goto('SQUARE', tries=0, centered=0, face_x=guard + st.robot_front_x)
+                    self._event(f'{box.id}: in front of the box ({100 * dist:.0f} cm by '
+                                f'{src}, the camera lost it'
+                                + (', LiDAR: something right ahead' if body else '')
+                                + f'), level {box.level}; squaring up')
+                    self._goto('SQUARE', tries=0, centered=0, face_x=dist + st.robot_front_x,
+                               squared=ph.get('hold_heading') is not None)
                     return
                 v = max(st.servo_min_v,
-                        min(st.servo_max_v, st.servo_gain_v * (guard - st.servo_stop_gap)))
+                        min(st.servo_max_v, st.servo_gain_v * (dist - st.servo_stop_gap)))
                 self.p.send_velocity(v, 0.0)
-                self._servo_log(now, guard, 0.0, 'lidar only: ' + ph.get('pick_why', '?'), v,
+                self._servo_log(now, dist, 0.0, f'{src} only: ' + ph.get('pick_why', '?'), v,
                                 0.0, guard)
                 return
         if seen is None:
@@ -1398,15 +1442,24 @@ class RestockCore:
         stop_by = None
         if gap <= st.servo_stop_gap:
             stop_by = f'camera ({how})'
-        elif guard is not None and guard <= st.servo_stop_gap and abs(bearing) < 0.25:
+        elif st.lidar_sees_boxes and guard is not None and guard <= st.servo_stop_gap \
+                and abs(bearing) < 0.25:
             stop_by = 'LiDAR'                 # something right in front: the face or a rack
             gap = guard
+        elif not st.lidar_sees_boxes and guard is not None and guard <= st.servo_guard_stop:
+            # the LiDAR is above the box: what it sees is the rack or a wall, and the
+            # robot's body must not reach it (the camera's distance may be off)
+            stop_by = f'LiDAR guard (something {100 * guard:.0f} cm ahead of the fork tips)'
         if stop_by:
             self.p.send_velocity(0.0, 0.0)
             self._event(f'{box.id}: in front of the box ({100 * gap:.0f} cm by {stop_by}), '
                         f'level {box.level}; squaring up')
-            self._goto('SQUARE', tries=0, centered=0, face_x=gap + st.robot_front_x)
+            self._goto('SQUARE', tries=0, centered=0, face_x=gap + st.robot_front_x,
+                       squared=ph.get('hold_heading') is not None)
             return
+        if ph.get('hold_heading') is not None and pose is not None:
+            # square in front of the face: drive straight, keep the heading by odometry
+            bearing = wrap(ph['hold_heading'] - pose[2])
         w = self._servo_w(bearing)
         v = 0.0
         if abs(bearing) < 0.25:                    # facing it: drive, slower near the end
@@ -1446,21 +1499,43 @@ class RestockCore:
             return
 
     def _front_check(self, now, pose):
-        """Close to the box: is the robot in front of the face with the QR code? If not,
-        turn - drive - turn to in front of it (servo_front_gap away), then servo again."""
+        """Close to the box (servo_front_gap): is the robot square in front of the pick
+        face, on its center line? If not, turn - drive - turn to there, then servo
+        straight in. The pick face is the one with the QR code; its direction comes
+        from the RANSAC line on the bottom of the box's outline when that face is the
+        one seen (more exact than the QR's corners), else from the QR. No QR seen in
+        front_look_s: the face in front of the robot."""
         box, st, ph = self.box, self.s, self.ph
-        if box.front_yaw is None:
+        fit = self._face_fit()
+        n_fit = None if fit is None else wrap(pose[2] + math.pi + fit[1])
+        n_qr = box.front_yaw
+        if n_qr is None and ph['moves'] == 0:           # look once, not after every move
             if ph['front_wait'] is None:
                 ph['front_wait'] = now
                 self._event(f'{box.id}: close to the box, looking for its QR code (the '
                             f'front face)')
             if now - ph['front_wait'] < st.front_look_s:
                 return
-            self._event(f'{box.id}: no QR code seen on this side: taking the face in front '
-                        f'of the robot')
+        if n_qr is not None and n_fit is not None and \
+                abs(wrap(n_fit - n_qr)) < math.radians(25):
+            n, what = n_fit, 'the QR face'
+        elif n_qr is not None:
+            n, what = n_qr, 'the QR face'
+        elif n_fit is not None:
+            n, what = n_fit, 'the face in front (no QR seen)'
+        else:
+            self._event(f'{box.id}: no QR code and no face line: going on from here')
             ph['front_ok'] = True
             return
-        n = box.front_yaw
+        if fit is not None and abs(wrap(n_fit - n)) < math.radians(25):
+            # the box center: half the depth behind the measured face line (across the
+            # face it stays where the camera tracks it)
+            fx = pose[0] + fit[0] * math.cos(pose[2])
+            fy = pose[1] + fit[0] * math.sin(pose[2])
+            dn = (fx - box.x) * math.cos(n) + (fy - box.y) * math.sin(n) \
+                - self.spec.depth / 2
+            box.x += dn * math.cos(n)
+            box.y += dn * math.sin(n)
         reach = self.spec.depth / 2 + st.servo_front_gap + st.robot_front_x
         px, py = box.x + reach * math.cos(n), box.y + reach * math.sin(n)
         heading = wrap(n + math.pi)
@@ -1468,20 +1543,21 @@ class RestockCore:
         # sideways distance of the robot from the face's center line
         off = -(pose[0] - box.x) * math.sin(n) + (pose[1] - box.y) * math.cos(n)
         if abs(err) <= math.radians(st.front_tol_deg) and abs(off) <= st.front_tol_m:
-            self._event(f'{box.id}: in front of the QR face ({math.degrees(err):+.0f} deg, '
-                        f'{100 * off:+.0f} cm off its center line)')
+            self._event(f'{box.id}: square in front of {what} ({math.degrees(err):+.1f} deg, '
+                        f'{100 * off:+.1f} cm off its center line): straight in')
             ph['front_ok'] = True
+            ph['hold_heading'] = heading                 # no more steering on the image
             return
         if ph['moves'] >= st.front_max_moves:
             self._event(f'{box.id}: still {math.degrees(err):+.0f} deg / {100 * off:+.0f} cm '
-                        f'off the QR face after {ph["moves"]} moves: going on from here')
+                        f'off {what} after {ph["moves"]} moves: going on from here')
             ph['front_ok'] = True
             return
-        self._event(f'{box.id}: the QR face is {math.degrees(err):+.0f} deg / '
+        self._event(f'{box.id}: {what} is {math.degrees(err):+.0f} deg / '
                     f'{100 * off:+.0f} cm off: moving in front of it')
         moves = ph['moves'] + 1
-        # Once in front of the QR face, the robot goes straight in: by construction the
-        # face is servo_front_gap ahead (the LiDAR finishes if the camera loses the box).
+        # Square in front of the face, servo_front_gap away: then straight in (odometry
+        # finishes if the camera loses the box).
         self._move_to(pose, px, py, heading,
                       lambda: self._goto('SERVO', moves=moves, ref_gap=st.servo_front_gap),
                       'front face')
@@ -1536,11 +1612,14 @@ class RestockCore:
         self._event(f'{self.box.id} servo: box {g} ({how}), bearing {b}, LiDAR ahead {a}'
                     f' -> v {v:.2f} m/s, w {w:+.2f} rad/s')
 
-    def _enter_SQUARE(self, tries=0, centered=0, face_x=None):
-        """Parallel to the pick face. Floor box: RANSAC line on the LiDAR, turn by its
-        angle. Rack box: the rack edge's direction on the map. Measured once the robot
-        has stood still for look_settle_s (fresh scan and image after a turn)."""
-        self.ph.update(t0=self.p.now(), tries=tries, centered=centered, face_x=face_x)
+    def _enter_SQUARE(self, tries=0, centered=0, face_x=None, squared=False):
+        """Parallel to the pick face: RANSAC line on the LiDAR (if it sees boxes) or on
+        the camera's outline of the box, turn by its angle; else the QR / rack edge.
+        Measured once the robot has stood still for look_settle_s. squared: the robot
+        was squared to the face at servo_front_gap and drove straight in; up close the
+        camera sees too little of the box to do better, so only the centering is left."""
+        self.ph.update(t0=self.p.now(), tries=tries, centered=centered, face_x=face_x,
+                       squared=squared)
         self.detail = f'{self.box.id}: squaring up'
 
     def _tick_SQUARE(self, now):
@@ -1551,14 +1630,17 @@ class RestockCore:
         self.ph['settled'] = now - self.s.look_settle_s / 2
         box = self.box
         pose = self.p.slam_pose()
-        fit = self.p.scan_face()
+        squared = self.ph.get('squared')
+        fit = None if squared else self._face_fit()
         if fit is not None and box.level > 0 and face_x is not None and \
                 abs(fit[0] - face_x) > 0.12:
             fit = None                  # the LiDAR sees something else (a rack post)
         if pose is None:
             self._goto('READ_QR')
             return
-        if fit is not None:
+        if squared:
+            dist, yaw_err = None, 0.0
+        elif fit is not None:
             dist, yaw_err = fit
         elif box.front_yaw is not None:
             dist, yaw_err = None, wrap(box.front_yaw + math.pi - pose[2])
@@ -1593,7 +1675,8 @@ class RestockCore:
         lateral = self._lateral(pose)
         if lateral is not None and abs(lateral) > self.s.center_tol and \
                 centered < self.s.center_tries:
-            self._goto('CENTER', lateral=lateral, tries=centered, face_x=face_x)
+            self._goto('CENTER', lateral=lateral, tries=centered, face_x=face_x,
+                       squared=bool(self.ph.get('squared')))
             return
         self._event(f'{box.id}: parallel to the face ({math.degrees(yaw_err):+.1f} deg'
                     + (f', {100 * lateral:+.1f} cm off center' if lateral is not None else '')
@@ -1659,7 +1742,7 @@ class RestockCore:
         frame_w = (d.get('frame') or [None])[0]
         return G.face_center_offset(cam, d['box'], forward, self.spec, frame_w)
 
-    def _enter_CENTER(self, lateral, tries, face_x=None):
+    def _enter_CENTER(self, lateral, tries, face_x=None, squared=False):
         """Side step: turn 90 deg toward the box center, drive the offset, turn back."""
         side = math.copysign(math.pi / 2, lateral)
         self.detail = f'{self.box.id}: centering ({100 * lateral:+.1f} cm)'
@@ -1668,7 +1751,7 @@ class RestockCore:
         def back():
             self._await(self.p.rotate(-side), t,
                         lambda: self._goto('SQUARE', tries=0, centered=tries + 1,
-                                           face_x=face_x),
+                                           face_x=face_x, squared=squared),
                         lambda r: self._box_end('failed', r), 'center: turn back')
 
         def drive():
@@ -1724,7 +1807,7 @@ class RestockCore:
         box.x, box.y, box.level = sg.x, sg.y, sg.level
         box.yaw = wrap(pose[2] + math.pi)        # pick face looks at the robot (open floor)
         if box.level == 0:
-            fit = self.p.scan_face()
+            fit = self._face_fit()
             if fit is not None:
                 dist, yaw_err = fit
                 box.yaw = wrap(pose[2] + math.pi + yaw_err)
@@ -1883,7 +1966,7 @@ class RestockCore:
         box = self.box
         gap = self.s.align_gap
         if box.level == 0:
-            fit = self.p.scan_face()
+            fit = self._face_fit()
             if fit is not None:
                 dist, yaw_err = fit
                 gap = dist - self.s.robot_front_x
@@ -1909,10 +1992,9 @@ class RestockCore:
     def _enter_PICK(self):
         box = self.box
         gap = self.s.ready_gap
-        if box.level == 0:
-            fit = self.p.scan_face()
-            if fit is not None:
-                gap = max(0.0, fit[0] - self.s.robot_front_x)
+        fit = self._face_fit()
+        if fit is not None:
+            gap = max(0.0, fit[0] - self.s.robot_front_x)
         box.picks += 1
         self.detail = f'{box.id}: PickBox (forklift), attempt {box.picks}'
         self._await(self.p.pick(box.id, box.level, self._face_pose(box), gap),

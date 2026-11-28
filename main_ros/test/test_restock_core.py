@@ -253,6 +253,34 @@ class SimPorts:
             return None
         return [max(min(us), 0), max(min(vs), 0), min(max(us), 640), min(max(vs), 480)]
 
+    def _outline(self, b):
+        """The near model's outline of b: the hull of the corners of every face the
+        camera sees (one face head-on, a V of two faces at a slant), in pixels."""
+        import cv2
+        foot = G.BoxFootprint(b.x, b.y, b.yaw, self.spec)
+        z0 = self.spec.level_heights[b.level] - self.cam.base_height
+        pts = []
+        for name, (fx, fy), normal in foot.faces():
+            view = math.atan2(self.pose[1] - fy, self.pose[0] - fx)
+            if math.cos(wrap(view - normal)) <= 0.05:
+                continue
+            half = (self.spec.width if name in ('front', 'back') else self.spec.depth) / 2
+            tx, ty = -math.sin(normal), math.cos(normal)
+            for s_ in (-half, half):
+                for z in (z0, z0 + self.spec.height):
+                    pb = G.relative(tuple(self.pose), (fx + s_ * tx, fy + s_ * ty, 0.0))
+                    po = self.Tinv @ np.array([pb[0], pb[1], z, 1.0])
+                    if po[2] <= 0.05:
+                        return None
+                    pts.append([self.cam.cx + self.cam.fx * po[0] / po[2],
+                                self.cam.cy + self.cam.fy * po[1] / po[2]])
+        if len(pts) < 4:
+            return None
+        hull = cv2.convexHull(np.float32(pts)).reshape(-1, 2)
+        hull[:, 0] = np.clip(hull[:, 0], 0, 639)
+        hull[:, 1] = np.clip(hull[:, 1], 0, 479)
+        return hull.tolist()
+
     def _qr_quad(self, b, side=0.06):
         """Image corners of b's QR code (a square on its qr face) if that face is turned
         toward the camera (found, maybe not read), else None."""
@@ -307,8 +335,11 @@ class SimPorts:
             _, b, bb = vis[0]                         # like the model: the nearest one
             self._near = (b, bb)
             alls = [v[2] + [0.9] for v in vis]
-            return [(t, {'found': True, 'stamp': t, 'box': bb, 'frame': [640, 480],
-                         'all': alls}) for t in stamps]
+            out = {'found': True, 'box': bb, 'frame': [640, 480], 'all': alls}
+            poly = self._outline(b)
+            if poly is not None:
+                out['polygon'] = poly
+            return [(t, dict(out, stamp=t)) for t in stamps]
         if stream == 'qr':
             vis = self._visible(0.9)
             codes = []
@@ -526,7 +557,7 @@ def test_vision_servo_stops_on_the_lidar_before_a_rack_edge(tmp_path):
     """Something sticks out in front of the box (a rack edge): the LiDAR corridor ahead
     stops the servo there, the robot never drives into it."""
     box = box_on_rack('soriene')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**dict(VISION, lidar_sees_boxes=True)))
     run(core, ports, stop_when=lambda: core.phase == 'SERVO')
     x, y, _ = ports.pose
     a = math.atan2(box.y - y, box.x - x)                     # robot -> box
@@ -584,7 +615,7 @@ def test_vision_servo_finishes_on_the_lidar_when_the_camera_loses_the_box(tmp_pa
     """Close to the box the detectors see nothing any more (box cut by the image, hidden
     by the rack): the LiDAR still sees it straight ahead, the servo ends on it."""
     box = box_against_left_wall('emezon', qr='right')        # no QR on the near side
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**dict(VISION, lidar_sees_boxes=True)))
     plain = ports.messages
 
     def messages(stream, since):
@@ -597,7 +628,7 @@ def test_vision_servo_finishes_on_the_lidar_when_the_camera_loses_the_box(tmp_pa
     run(core, ports, stop_when=lambda: core.phase in ('SQUARE', 'RESUME_GO'))
     assert core.phase == 'SQUARE', ports.logs[-12:]
     assert any('by LiDAR, the camera lost it' in t for t in ports.logs), ports.logs[-12:]
-    assert any('lidar only' in t for t in ports.logs)
+    assert any('LiDAR only' in t for t in ports.logs)
 
 
 def test_shelf_box_with_the_real_camera_and_a_sendero_leg_that_stops_short(tmp_path):
@@ -674,6 +705,26 @@ def test_a_box_dropped_by_the_colour_gate_still_counts_where_we_track_it(tmp_pat
     assert src == 'near-weak'
     core.box = rc.Box('box_01', box.x, box.y + 0.5, 0)      # tracked elsewhere: not ours
     assert core._pick_detection(ports.t - 0.6, ports.camera(), tuple(ports.pose)) is None
+
+
+def test_the_lidar_guards_the_body_when_it_cannot_see_the_box(tmp_path):
+    """LiDAR above the boxes (lidar_sees_boxes false): something at LiDAR height sticks
+    out 25 cm in front of the box face (a shelf edge): the servo stops on the guard
+    before the robot reaches it, whatever the camera says."""
+    box = box_against_left_wall('emezon')
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
+    run(core, ports, stop_when=lambda: core.phase == 'SERVO')
+    x, y, _ = ports.pose
+    a = math.atan2(box.y - y, box.x - x)
+    d = math.hypot(box.x - x, box.y - y) - box_depth() / 2 - 0.25
+    ports.walls_ahead = [(x + d * math.cos(a) - k * math.sin(a), y + d * math.sin(a) +
+                          k * math.cos(a)) for k in (-0.08, -0.04, 0.0, 0.04, 0.08)]
+    closest = []
+    run_on(core, ports, stop_when=lambda: closest.append(ports.scan_ahead()) or
+           core.phase != 'SERVO')
+    assert any('LiDAR guard' in t for t in ports.logs), ports.logs[-10:]
+    gaps = [g - core.s.robot_front_x for g in closest if g is not None]
+    assert min(gaps) > 0.08, min(gaps)                   # never closer than that
 
 
 def test_vision_approach_ends_lost_when_the_box_leaves_the_image(tmp_path):
