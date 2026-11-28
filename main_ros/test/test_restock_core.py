@@ -14,6 +14,8 @@ import math
 import os
 import sys
 
+import pytest
+
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -725,6 +727,43 @@ def test_the_lidar_guards_the_body_when_it_cannot_see_the_box(tmp_path):
     assert any('LiDAR guard' in t for t in ports.logs), ports.logs[-10:]
     gaps = [g - core.s.robot_front_x for g in closest if g is not None]
     assert min(gaps) > 0.08, min(gaps)                   # never closer than that
+
+
+def test_squares_up_on_a_box_the_colour_gate_drops(tmp_path):
+    """Shade on the box: the near model's box fails the carton-colour gate, so it only
+    comes as weak_target (with its outline). The robot still squares up to the face
+    from that outline and delivers the box."""
+    box = box_against_left_wall('emezon')
+    box.yaw = math.radians(20)
+    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
+    plain = ports.messages
+
+    def messages(stream, since):
+        out = plain(stream, since)
+        if stream != 'box_target':
+            return out
+        res = []
+        for t, d in out:
+            if d.get('found'):
+                wt = {k: v for k, v in d.items() if k not in ('found', 'all')}
+                d = {'found': False, 'stamp': t, 'all': [], 'weak_target': wt,
+                     'frame': [640, 480]}
+            res.append((t, d))
+        return res
+    ports.messages = messages
+    run(core, ports, stop_when=lambda: core.phase == 'READ_QR')
+    assert any('square in front of' in t for t in ports.logs), ports.logs[-12:]
+    name, (fx, fy), n = ports._face(box)
+    assert abs(wrap(ports.pose[2] - (n + math.pi))) < math.radians(4)
+    run_on(core, ports)
+    assert core.done and box.state == 'dock', ports.logs[-12:]
+
+
+def test_rack_face_from_the_map_snaps_to_the_map_axes(tmp_path):
+    core, ports = make_core(tmp_path, [], settings=rc.RestockSettings(**VISION))
+    assert core._snap_yaw(math.radians(-77)) == pytest.approx(-math.pi / 2)
+    assert abs(wrap(core._snap_yaw(math.radians(170)) - math.pi)) < 1e-9
+    assert core._snap_yaw(math.radians(45)) == pytest.approx(math.radians(45))  # no axis
 
 
 def test_vision_approach_ends_lost_when_the_box_leaves_the_image(tmp_path):

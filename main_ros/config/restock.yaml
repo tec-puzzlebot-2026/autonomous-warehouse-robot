@@ -55,7 +55,7 @@ restock:
   # then squares up to the face with a RANSAC line on the LiDAR, reads the QR on the
   # front face and hands off to the pick code. sendero: the old Sendero + Align path.
   approach_mode: vision
-  servo_start_gap: 0.35      # m, Sendero only drives boxes farther than this (+0.4 m)
+  servo_start_gap: 0.55      # m, Sendero only drives boxes farther than this (+0.4 m)
   servo_stop_gap: 0.20       # m, fork tips -> face where the servo stops
   servo_max_v: 0.15          # m/s
   servo_gain_v: 1.0          # 1/s, speed = gain x distance left (slows near the stop)
@@ -94,6 +94,8 @@ restock:
   servo_guard_stop: 0.12     # m
   servo_blind_tol: 0.10      # m, close up with no detection: drive on the LiDAR if it
                              # sees something this close to where the box should be
+  snap_face_deg: 25.0        # a rack face from the map within this of a map axis is
+                             # that axis: Sendero stops on the face's center line
   approach_vision_off: true  # no box detector while Sendero drives to the chosen box
                              # (no other box on the way distracts it); the servo starts
   servo_handoff_goal_m: 0.06 # at the goal (this close), when Sendero ends or stalls

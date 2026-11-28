@@ -159,6 +159,18 @@ class BoxTargetNode(Node):
         out = {"found": target is not None, "stamp": stamp, "ms": round(ms, 1), "n_det": self.det.n_det,
                "all": self.det.all_boxes, "dropped": self.det.dropped,
                "weak": getattr(self.det, "weak_boxes", [])}
+        wt = getattr(self.det, "weak_target", None)
+        if target is None and wt is not None:
+            # confident box the colour gate dropped, with its outline: not "found", but a
+            # node already tracking a box may use it (restocking's visual servo)
+            weak = {k: v for k, v in wt.items() if k not in ("polygon", "rect")}
+            poly = wt.get("polygon")
+            if poly is not None and len(poly) >= 3:
+                poly = cv2.approxPolyDP(np.asarray(poly, np.float32).reshape(-1, 1, 2), 2.0, True)
+                weak["polygon"] = [[round(float(u), 1), round(float(v), 1)]
+                                   for u, v in poly.reshape(-1, 2)[:60]]
+            out["weak_target"] = weak
+            out["frame"] = [int(frame.shape[1]), int(frame.shape[0])]
         if target is not None:
             W = frame.shape[1]
             out.update({k: v for k, v in target.items() if k != "polygon"})

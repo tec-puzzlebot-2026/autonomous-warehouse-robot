@@ -112,7 +112,7 @@ class RestockSettings:
     approach_mode: str = 'vision'
     # Sendero brings the robot this far (fork tips -> face) when the box is farther,
     # outside its costmap inflation; from there on only vision moves it.
-    servo_start_gap: float = 0.35      # m
+    servo_start_gap: float = 0.55      # m
     servo_stop_gap: float = 0.20       # m, fork tips -> face where the servo stops
     servo_max_v: float = 0.15          # m/s
     servo_gain_v: float = 1.0          # 1/s: speed = gain x distance left to the stop
@@ -159,6 +159,7 @@ class RestockSettings:
     # on the way can distract it); the servo starts at the Sendero goal (within
     # servo_handoff_goal_m), when Sendero ends, or after servo_handoff_still_s still.
     approach_vision_off: bool = True
+    snap_face_deg: float = 25.0        # rack face from the map: snap to the map axes
     servo_handoff_goal_m: float = 0.06
     servo_handoff_margin: float = 0.25  # m: servo takes over at servo_start_gap + this
     servo_handoff_still_s: float = 4.0  # or when Sendero has not moved the robot this long
@@ -1071,7 +1072,7 @@ class RestockCore:
         box = self.box
         self._vision('box_target')
         if box.level > 0 and box.yaw is None:      # rack: the face toward the free floor
-            box.yaw = open_direction(self.world.grid, box.x, box.y)
+            box.yaw = self._snap_yaw(open_direction(self.world.grid, box.x, box.y))
         pose = self.p.slam_pose()
         far = True
         if pose is not None:
@@ -1101,6 +1102,15 @@ class RestockCore:
             self._goto('SERVO')
         self._nav(target, self.s.profile_patrol, lambda: self._goto('SERVO'),
                   nav_failed, f'{box.id} approach')
+
+    def _snap_yaw(self, yaw):
+        """The racks stand square to the arena walls (the map axes): a face direction
+        estimated from the map within snap_face_deg of an axis is that axis, so Sendero
+        stops right on the face's center line, not off to one side."""
+        if self.s.snap_face_deg <= 0:
+            return yaw
+        q = round(yaw / (math.pi / 2)) * (math.pi / 2)
+        return wrap(q) if abs(wrap(yaw - q)) <= math.radians(self.s.snap_face_deg) else yaw
 
     def _watch_servo_handoff(self, now):
         """While Sendero drives toward the box: hand over to the visual servo as soon as
@@ -1215,7 +1225,8 @@ class RestockCore:
         for src, stream in (('near', 'box_target'), ('far', 'box_far')):
             every = self.p.messages(stream, since)
             msgs = [(t, d) for t, d in every
-                    if d.get('found') or d.get('all') or (box is not None and d.get('weak'))]
+                    if d.get('found') or d.get('all') or
+                    (box is not None and (d.get('weak') or d.get('weak_target')))]
             if not msgs:
                 dr = every[-1][1].get('dropped') if every else None
                 why.append(f'{src}: no box in the image'
@@ -1237,6 +1248,9 @@ class RestockCore:
                                           'left': b[0] <= 2, 'right': b[2] >= frame[0] - 2}})
             if box is None:
                 return (src, t, cands[0]) if cands else None
+            wt = d.get('weak_target')
+            if wt and wt.get('box'):
+                cands.append(dict(wt, frame=frame, weak=True))   # with its outline
             for b in d.get('weak') or []:
                 # confident, but failed the carton-colour gate (shade, slant): good enough
                 # for the box we already track if it sits right where we expect it
@@ -1280,16 +1294,10 @@ class RestockCore:
         cam, pose = self.p.camera(), self.p.slam_pose()
         if cam is None or pose is None:
             return None
-        msgs = [d for t, d in self.p.messages('box_target', self.p.now() - 0.6)
-                if d.get('found') and d.get('polygon')]
-        if not msgs:
+        pick = self._pick_detection(self.p.now() - 0.6, cam, pose)
+        if pick is None or not pick[2].get('polygon'):   # only our box's outline
             return None
-        d = msgs[-1]
-        if self.box is not None:                     # only the outline of our box
-            where = self._place(cam, pose, d)
-            if where is not None and math.hypot(where[0] - self.box.x,
-                                                where[1] - self.box.y) > self.s.servo_match_m:
-                return None
+        d = pick[2]
         level = self.box.level if self.box is not None else 0
         heights = self.spec.level_heights
         z = heights[min(max(int(level), 0), len(heights) - 1)]

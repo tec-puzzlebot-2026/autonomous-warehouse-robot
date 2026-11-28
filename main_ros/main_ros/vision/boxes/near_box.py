@@ -368,6 +368,14 @@ class NearBoxDetector:
             if det is not None:
                 poly = target_mask(det, outs[1], meta, self.s["net"]) if len(outs) > 1 else None
                 target = describe(det, poly, meta, self.s["classes"])
+            else:
+                # no carton-coloured box: the biggest confident one the colour gate dropped,
+                # with its outline (a node tracking a box decides if it is the one)
+                weak = select_target(getattr(self, "_weak_dets", []), self.s["min_size_px"])
+                if weak is not None:
+                    poly = (target_mask(weak, outs[1], meta, self.s["net"])
+                            if len(outs) > 1 else None)
+                    self.weak_target = describe(weak, poly, meta, self.s["classes"])
             t3 = time.perf_counter()
             self.timing = {"pre": 1e3 * (t1 - t0), "infer": 1e3 * (t2 - t1), "post": 1e3 * (t3 - t2)}
         self.prev = target["box"] if target else None
@@ -377,6 +385,8 @@ class NearBoxDetector:
         """Only confident detections that look like a carton (conf, colour gate)."""
         n0 = len(dets)
         self.weak_boxes = []
+        self._weak_dets = []
+        self.weak_target = None
         best = max((float(d["conf"]) for d in dets), default=0.0)
         dets = [d for d in dets if float(d["conf"]) >= float(self.s["conf"])]
         n1 = len(dets)
@@ -391,6 +401,7 @@ class NearBoxDetector:
             self.weak_boxes = [[round(float(v), 1) for v in d["box"]]
                                + [round(float(d["conf"]), 3), round(float(f), 3)]
                                for d, f in fr if f < need][:5]
+            self._weak_dets = [d for d, f in fr if f < need]
         dropped = {"raw": n0, "low_conf": n0 - n1, "colour": n1 - len(dets),
                    "best_conf": round(best, 3)}
         if need > 0 and fr and not dets:
@@ -424,12 +435,21 @@ class NearBoxDetector:
         det = select_target(dets, self.s["min_size_px"], self.prev, self.s["sticky"])
         meta = {"frame": (W, H), "roi": (x0, y0, x1, y1)}
         target = None
-        if det is not None:
+        weak = None
+        if det is None:
+            weak = select_target(getattr(self, "_weak_dets", []), self.s["min_size_px"])
+        for d in (det, weak):
+            if d is None:
+                continue
             poly = None
-            if det["poly"] is not None and len(det["poly"]) >= 3:   # same convex outline as the raw path
-                poly = cv2.convexHull(det["poly"].astype(np.float32)).reshape(-1, 2) + [x0, y0]
-            target = describe(det, None if poly is None else poly.astype(np.float32), meta,
-                              self.s["classes"])
+            if d["poly"] is not None and len(d["poly"]) >= 3:   # same convex outline as the raw path
+                poly = cv2.convexHull(d["poly"].astype(np.float32)).reshape(-1, 2) + [x0, y0]
+            out = describe(d, None if poly is None else poly.astype(np.float32), meta,
+                           self.s["classes"])
+            if d is det:
+                target = out
+            else:
+                self.weak_target = out
         self.timing = {"pre+infer": 1e3 * (t2 - t0), "post": 1e3 * (time.perf_counter() - t2)}
         return target
 
