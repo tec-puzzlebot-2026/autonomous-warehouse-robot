@@ -114,7 +114,8 @@ class RestockSettings:
     # outside its costmap inflation; from there on only vision moves it.
     servo_start_gap: float = 0.35      # m
     servo_stop_gap: float = 0.20       # m, fork tips -> face where the servo stops
-    servo_max_v: float = 0.08          # m/s
+    servo_max_v: float = 0.15          # m/s
+    servo_gain_v: float = 1.0          # 1/s: speed = gain x distance left to the stop
     servo_max_w: float = 0.5           # rad/s
     servo_k_bearing: float = 1.5       # rad/s per rad of bearing to the box
     servo_lost_s: float = 3.0          # s without the box in the image: lost
@@ -207,7 +208,7 @@ class RestockSettings:
     # A navigation goal the robot does not move for this long is given up (retried
     # once): Sendero holding a goal without driving never blocks restocking. 0 = off.
     nav_stall_s: float = 25.0
-    min_far_conf: float = 0.80         # far detector confidence that starts a box task
+    min_far_conf: float = 0.70         # far detector confidence that starts a box task
     # With boxes_always_on: a box seen while driving to a viewpoint stops the patrol
     # there (the route resumes at that viewpoint after the box).
     watch_while_driving: bool = True
@@ -1339,7 +1340,8 @@ class RestockCore:
                                 f'LiDAR, the camera lost it), level {box.level}; squaring up')
                     self._goto('SQUARE', tries=0, centered=0, face_x=guard + st.robot_front_x)
                     return
-                v = max(st.servo_min_v, min(st.servo_max_v, 0.6 * (guard - st.servo_stop_gap)))
+                v = max(st.servo_min_v,
+                        min(st.servo_max_v, st.servo_gain_v * (guard - st.servo_stop_gap)))
                 self.p.send_velocity(v, 0.0)
                 self._servo_log(now, guard, 0.0, 'lidar only: ' + ph.get('pick_why', '?'), v,
                                 0.0, guard)
@@ -1408,7 +1410,7 @@ class RestockCore:
         w = self._servo_w(bearing)
         v = 0.0
         if abs(bearing) < 0.25:                    # facing it: drive, slower near the end
-            v = max(st.servo_min_v, min(st.servo_max_v, 0.6 * (gap - st.servo_stop_gap)))
+            v = max(st.servo_min_v, min(st.servo_max_v, st.servo_gain_v * (gap - st.servo_stop_gap)))
         self.p.send_velocity(v, w)
         self._servo_log(now, gap, bearing, how, v, w, guard)
 

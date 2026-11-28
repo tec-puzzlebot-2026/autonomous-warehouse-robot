@@ -57,7 +57,8 @@ restock:
   approach_mode: vision
   servo_start_gap: 0.35      # m, Sendero only drives boxes farther than this (+0.4 m)
   servo_stop_gap: 0.20       # m, fork tips -> face where the servo stops
-  servo_max_v: 0.08          # m/s
+  servo_max_v: 0.15          # m/s
+  servo_gain_v: 1.0          # 1/s, speed = gain x distance left (slows near the stop)
   servo_max_w: 0.5           # rad/s
   servo_k_bearing: 1.5       # rad/s per rad of bearing
   servo_lost_s: 3.0          # s without the box in the image: lost
@@ -140,7 +141,7 @@ restock:
                              # the box to the other faces when the front has none
   no_qr_company: walnut      # a box whose QR is not read is still picked and taken here
                              # ('' = leave it in the drop zone as "data missing")
-  min_far_conf: 0.80         # far detector confidence that starts a box task (the far
+  min_far_conf: 0.70         # far detector confidence that starts a box task (the far
                              # model itself reports from 0.40, shown in the overlay)
   watch_while_driving: true  # a box seen while driving to a viewpoint stops the patrol
                              # there; after the box, the route goes on from that viewpoint
@@ -212,7 +213,7 @@ ports:
   base_link_height: 0.047
   # camera_mount comes from config/aruco_localization.yaml (the EKF's calibration)
   motion:                           # our own straight drives and turns (odometry)
-    drive_speed: 0.06               # m/s
+    drive_speed: 0.12               # m/s
     turn_speed: 0.5                 # rad/s
     # Turning in place needs a break-away speed (the sim forklift does not turn at all
     # at 0.4 rad/s): turns get at least turn_min_speed, raised by turn_min_step (up to
