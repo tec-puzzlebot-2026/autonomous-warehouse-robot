@@ -315,7 +315,6 @@ metadata.yaml
 
 # model weights (remove these two lines if the team wants models in git)
 *.pt
-*.onnx
 
 # python / ROS build
 __pycache__/
