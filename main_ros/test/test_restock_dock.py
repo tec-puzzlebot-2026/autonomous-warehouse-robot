@@ -612,3 +612,28 @@ def test_deliver_only_with_an_unknown_company_stops_with_an_error(tmp_path):
     core, ports = make(tmp_path, [], debug_carry='acme')
     T.run(core, ports)
     assert 'unknown company' in core.error
+
+
+def test_sendero_stopping_short_of_a_known_dock_is_taken_over(tmp_path):
+    """Carrying to a known dock, Sendero stops 13 cm short of the entrance, turned
+    50 deg off, and never reports the goal done: once still, the robot takes over
+    (logo check, squaring up by odometry) and the box ends in the dock."""
+    core, ports = make(tmp_path, [], debug_carry='walnut')
+    held = T.SimBox(0.0, 0.0, 0.0, 0, 'walnut')
+    held.state = 'carried'
+    ports.carried = held
+    plain_nav = ports.navigate
+
+    def navigate(pose, profile):
+        if core.phase == 'DELIVER_GO':
+            x, y, th = pose
+            ports.pose = [x - 0.13 * math.cos(th), y - 0.13 * math.sin(th),
+                          wrap(th + math.radians(50))]
+            return T.Handle(ports, 1e9)
+        return plain_nav(pose, profile)
+    ports.navigate = navigate
+    T.run(core, ports)
+    assert any('Sendero stopped 13 cm from the walnut dock entrance' in t
+               for t in ports.logs), ports.logs[-25:]
+    assert core.done and held.state == 'dock', ports.logs[-25:]
+    assert ports.world_docks['walnut'].contains(held.x, held.y)

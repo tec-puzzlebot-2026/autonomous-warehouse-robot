@@ -508,7 +508,7 @@ class RestockCore:
                 self._track_box(now)
                 if self.wait is not None:
                     self._watch_sendero_leg(now)
-            elif self.phase == 'OPENING_GO' and self.wait is not None:
+            elif self.phase in ('OPENING_GO', 'DELIVER_GO') and self.wait is not None:
                 self._watch_opening_leg(now)
         else:
             handler = getattr(self, '_tick_' + self.phase, None)
@@ -2497,6 +2497,9 @@ class RestockCore:
             return
         d = self.world.docks[dock or box.company]
         tried = list(tried)
+        # Sendero stopping short of the entrance (close and still): take over from there
+        self.ph.update(goal=d.entrance, dock=d.company, still_pose=None,
+                       still_since=self.p.now())
         self.detail = f'{box.id}: carrying it to the {d.company} dock'
         self._nav(d.entrance, self.s.profile_carrying,
                   lambda: self._goto('CONFIRM_LOGO', dock=d.company, tried=tried),
@@ -2556,17 +2559,22 @@ class RestockCore:
             pass
         self.p.cancel_motion()
         ph['took_over'] = True
-        o, tried = ph['opening'], ph.get('_args', {}).get('tried', [])
+        tried = list(ph.get('_args', {}).get('tried', []))
         turn = wrap(goal[2] - pose[2])
-        self._event(f'{self.box.id}: stopped {100 * off:.0f} cm from the pose in front of the '
-                    f'opening: reading its logo from here (turning {math.degrees(turn):+.0f} '
-                    f'deg first)')
+        if self.phase == 'DELIVER_GO':              # a known dock: check its logo, square up
+            dock = ph['dock']
+            where = f'the {dock} dock entrance'
+            after = lambda: self._goto('CONFIRM_LOGO', dock=dock, tried=tried)  # noqa: E731
+        else:
+            o = ph['opening']
+            where = 'the pose in front of the opening'
+            after = lambda: self._goto('OPENING_LOOK', opening=o, tried=tried)  # noqa: E731
+        self._event(f'{self.box.id}: Sendero stopped {100 * off:.0f} cm from {where}: '
+                    f'reading its logo from here (turning {math.degrees(turn):+.0f} deg first)')
         if abs(turn) < math.radians(8):
-            self._goto('OPENING_LOOK', opening=o, tried=list(tried))
+            after()
             return
-        self._await(self.p.rotate(turn), st.drive_timeout_s,
-                    lambda: self._goto('OPENING_LOOK', opening=o, tried=list(tried)),
-                    lambda r: self._goto('OPENING_LOOK', opening=o, tried=list(tried)),
+        self._await(self.p.rotate(turn), st.drive_timeout_s, after, lambda r: after(),
                     'turn to the logo')
 
     def _enter_OPENING_LOOK(self, opening=None, tried=(), scan=0):
