@@ -376,8 +376,11 @@ steps:
     cmd: "ros2 run main_ros sim_forklift --ros-args -p use_sim_time:={use_sim_time}"
     ready:
       - message: /forklift/current_height_mm
+      # the forks' IR sensors (pick_back checks the box on the forks with them,
+      # carry_sensor ir_cover): published by simulation/scripts/sim_ir_sensors.py in Isaac
+      - message: /forklift/ir1_state
     timeout_s: 30
-    hint: "Isaac: the ROS2_Forklift graph (/forklift/joint_command) and /joint_states with the forklift slide joints."
+    hint: "Isaac: the ROS2_Forklift graph (/forklift/joint_command) and /joint_states with the forklift slide joints. No /forklift/ir1_state: run main_ros/main_ros/simulation/scripts/sim_ir_sensors.py in Isaac's Script Editor (or start Isaac with --exec <that file>) and press Play."
 
   # PickBox / SetDownBox server (forklift_cmd per mode above): sim = forklift_bridge
   # (control_forklift's pick_back), real = the placeholder for now.
