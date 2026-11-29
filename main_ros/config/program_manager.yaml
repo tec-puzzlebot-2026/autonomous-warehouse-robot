@@ -350,12 +350,12 @@ steps:
 
   - name: box_target
     stage: restocking
-    # The NEAR model. Restocking's vision docking uses only box_far (restock.yaml
-    # dock_stream), so this one stays switched off (loaded, no inference, ~0 CPU); it
-    # is for approach_mode sendero or dock_stream box_target.
-    # min_conf / min_color_fraction: only a confident, carton-coloured detection is the
-    # box (near_box.py): a white wall or a marker in front of the robot is not.
-    cmd: "ros2 run main_ros box_target --ros-args -p model:={box_near_model} -p enabled:=false -p min_conf:=0.6 -p min_color_fraction:=0.15 -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
+    # The NEAR model: switched on only during the docking looks (with box_far and the
+    # QR reader); loaded but idle (no inference, ~0 CPU) the rest of the time.
+    # min_conf: a box from 45 %; low_conf .. min_conf: listed as weak detections, which
+    # the docking still uses for the box it is looking for. min_color_fraction: only a
+    # carton-coloured detection is a box (a white wall or a marker is not).
+    cmd: "ros2 run main_ros box_target --ros-args -p model:={box_near_model} -p enabled:=false -p min_conf:=0.45 -p low_conf:=0.20 -p min_color_fraction:=0.15 -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
     ready:
       - node: /box_target
     timeout_s: 60

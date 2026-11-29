@@ -135,3 +135,30 @@ def test_a_code_without_its_white_border_on_a_coloured_carton():
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     assert not any(cv2.QRCodeDetector().detectAndDecode(gray)[0] for _ in [0])
     assert [c['raw'] for c in decode_qr(img, make_detectors())] == ['EMEZON-03']
+
+
+def test_a_small_slanted_borderless_code_is_read_with_zxing():
+    """About 50 px across (2.4 px per module), slanted by the camera's pitch, printed
+    without its border on the carton: OpenCV's detectors miss it, zxing-cpp reads it
+    (decode_qr tries zxing first when it is installed)."""
+    import pytest
+    from main_ros.vision.qr import decode as D
+    if not D.zxing_available():
+        pytest.skip('zxing-cpp not installed (pip install zxing-cpp)')
+    q = cv2.QRCodeEncoder.create().encode('EMEZON-03')
+    ys, xs = np.nonzero(q < 128)
+    core = cv2.resize(q[ys.min():ys.max() + 1, xs.min():xs.max() + 1], (400, 400),
+                      interpolation=cv2.INTER_NEAREST)
+    carton = np.array((120, 170, 200), np.uint8)
+    patch = np.ascontiguousarray(np.where(core[..., None] > 128, carton, 20).astype(np.uint8))
+    src = np.float32([[0, 0], [400, 0], [400, 400], [0, 400]])
+    k = 3.0                                             # 50 px, top edge 3 px narrower
+    dst = np.float32([[295 + k, 275], [345 - k, 275], [345, 325], [295, 325]])
+    H = cv2.getPerspectiveTransform(src, dst)
+    img = np.empty((480, 640, 3), np.uint8)
+    img[:] = carton
+    warped = cv2.warpPerspective(patch, H, (640, 480), flags=cv2.INTER_AREA)
+    inside = cv2.warpPerspective(np.full((400, 400), 255, np.uint8), H, (640, 480)) > 0
+    img[inside] = warped[inside]
+    img = cv2.GaussianBlur(img, (0, 0), 0.7)
+    assert [c['raw'] for c in D.decode_qr(img, D.make_detectors())] == ['EMEZON-03']

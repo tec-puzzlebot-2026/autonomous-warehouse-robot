@@ -39,7 +39,8 @@ from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
 
 from main_ros.vision.boxes.box_target_node import image_to_bgr
-from main_ros.vision.qr.decode import decode_qr, load_companies, locate_qr, make_detectors
+from main_ros.vision.qr.decode import (decode_qr, load_companies, locate_qr, make_detectors,
+                                       zxing_available)
 
 
 class QrReaderNode(Node):
@@ -69,7 +70,12 @@ class QrReaderNode(Node):
         self.get_logger().info(
             f'QR reader on {topic} '
             f'({len(self.companies) if self.companies is not None else "no"} codes known; '
-            f'{"enabled" if self.enabled else "disabled until enabled"})')
+            f'{"enabled" if self.enabled else "disabled until enabled"}; reader: '
+            f'{"zxing-cpp, then OpenCV" if zxing_available() else "OpenCV only"})')
+        if not zxing_available():
+            self.get_logger().warn(
+                'zxing-cpp is not installed: small codes are hard to read with OpenCV '
+                'alone (python3 -m pip install --break-system-packages zxing-cpp)')
 
     def on_enable(self, msg):
         if bool(msg.data) != self.enabled:

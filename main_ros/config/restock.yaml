@@ -77,7 +77,7 @@ restock:
   # edge to edge, WITHOUT a white border. Measure yours in Isaac: a wrong size is the
   # same % error in distance. Each look that sees both box and code logs "QR code
   # X cm across by the box's width" to check it. 0 = use that measurement instead.
-  qr_size_m: 0.054
+  qr_size_m: 0.060           # the sim QR plates (assets/qr/small_*.usd): 21 modules x 2.86 mm
   dock_min_qr: 2             # QR sightings a look needs to place the face from them
   dock_qr_spread_deg: 3.0    # the QR plane gives the face's direction only when its
                              # sightings agree this well (also over the rack axis, like
@@ -97,7 +97,7 @@ restock:
   # around the line of sight it was spotted on (its bearing is exact, its range rough),
   # and nearer in bearing to ours than to any box spotted in the same image: a neighbour
   # on the rack is never taken for it, even when ours is not detected.
-  dock_spot_across_m: 0.12   # m sideways of that line of sight
+  dock_spot_across_m: 0.18   # m sideways of that line of sight (spotted while turning)
   dock_spot_range_frac: 0.40 # along it: this share of the spotting range ...
   dock_spot_along_min_m: 0.12  # ... and at least this
   dock_hint_deg: 15.0        # 'turn to the box in the image': only one this near ours

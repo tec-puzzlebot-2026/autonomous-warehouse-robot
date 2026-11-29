@@ -109,6 +109,11 @@ class BoxTargetNode(Node):
         min_conf = float(self.declare_parameter("min_conf", 0.0).value)
         if min_conf > 0:
             self.det.s["conf"] = min_conf
+        # from low_conf up to conf: listed apart as weak detections (the docking, which
+        # knows where its box is, can use them)
+        low_conf = float(self.declare_parameter("low_conf", 0.0).value)
+        if low_conf > 0:
+            self.det.s["low_conf"] = low_conf
         min_color = float(self.declare_parameter("min_color_fraction", -1.0).value)
         if min_color >= 0:
             self.det.s["min_color_fraction"] = min_color

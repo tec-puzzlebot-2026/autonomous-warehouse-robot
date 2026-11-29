@@ -9,7 +9,45 @@ second attempt with a contrast boost (CLAHE) catches codes in poor light or glar
 import cv2
 import numpy as np
 
+try:                                    # pip install zxing-cpp (optional, much better)
+    import zxingcpp
+except ImportError:                     # pragma: no cover - depends on the machine
+    zxingcpp = None
+
 _CLAHE = None
+
+
+def zxing_available():
+    return zxingcpp is not None
+
+
+def _zxing(images, scales):
+    """[(text, 4x2 corners in the ORIGINAL image's pixels)] with zxing-cpp: each image
+    (gray, brightest channel) at each scale until one reads. zxing reads small, slanted
+    and borderless codes that OpenCV's detectors miss (2-3 px per module)."""
+    if zxingcpp is None:
+        return []
+    fmt = zxingcpp.BarcodeFormat.QRCode
+    for scale in scales:
+        for img0 in images:
+            img = img0 if scale == 1.0 else cv2.resize(
+                img0, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            try:
+                res = zxingcpp.read_barcodes(img, formats=fmt)
+            except Exception:           # noqa: BLE001 - a bad frame, not a crash
+                res = []
+            found = []
+            for r in res:
+                text = (r.text or '').strip()
+                if not text:
+                    continue
+                p = r.position
+                pts = [(q.x / scale, q.y / scale) for q in
+                       (p.top_left, p.top_right, p.bottom_right, p.bottom_left)]
+                found.append((text, np.asarray(pts, np.float32)))
+            if found:
+                return found
+    return []
 
 
 def load_companies(path):
@@ -72,7 +110,13 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
     # colour channels the cream / kraft / gold carton is almost white and the black
     # modules stay black, so the carton itself is the quiet zone.
     images = [gray0] + ([np.ascontiguousarray(frame.max(axis=2))] if frame.ndim == 3 else [])
-    found = []
+    # zxing-cpp first (when installed): the brightest channel first (borderless codes on
+    # cartons), as is, then enlarged for small codes (not a big frame)
+    zx_scales = [1.0] + ([2.0, 3.0] if frame.shape[1] <= 800 else
+                         [1.5] if frame.shape[1] <= 1400 else [])
+    found = _zxing(images[::-1], zx_scales)
+    if found:
+        return _report(found, 1.0, companies, known)
     # Each detector, at the given scale, then contrast-equalized, then enlarged (a
     # small code's modules are only 2-3 px wide: twice the size decodes much better).
     # (not for a big image: a 1920 px frame is already sharp enough, and twice that is
@@ -96,6 +140,10 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
                 break
         if found:
             break
+    return _report(found, upscale, companies, known)
+
+
+def _report(found, upscale, companies, known):
     out = []
     for raw, pts in found:
         text = raw

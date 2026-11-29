@@ -126,7 +126,7 @@ class RestockSettings:
     # The QR code as a second source: where the detectors miss the box, its corners put
     # the face (box_dock.qr_face). qr_size_m: its side [m], the black square edge to edge
     # (no white border); 0 = learn it from the looks that see both box and QR code.
-    qr_size_m: float = 0.054
+    qr_size_m: float = 0.060
     dock_min_qr: int = 2               # QR sightings a look needs to place the face
     dock_qr_spread_deg: float = 3.0    # QR planes that scatter more: their direction unused
     dock_look_s: float = 1.0           # s of frames per look (after look_settle_s)
@@ -148,7 +148,7 @@ class RestockSettings:
     # band: at most dock_spot_across_m sideways of the spotting ray, and along it at most
     # dock_spot_range_frac of the spotting range (at least dock_spot_along_min_m). A
     # neighbour beside it on the rack is never taken for it, even when ours is missed.
-    dock_spot_across_m: float = 0.12
+    dock_spot_across_m: float = 0.18
     dock_spot_range_frac: float = 0.40
     dock_spot_along_min_m: float = 0.12
     # 'turn to the box in the image': only toward a box this close in bearing to ours
@@ -391,6 +391,7 @@ class RestockCore:
 
     def __init__(self, ports, settings=None, mission='restocking', folder=None, zone_cfg=None):
         self.p = ports
+        self._gate_misses = []                      # boxes outside the spot band (log)
         self.zone_cfg = zone_cfg or ZoneConfig()      # older mission folders without zones.yaml
         self.s = settings or RestockSettings()
         self.mission = mission                  # 'restocking' (map loaded) or 'full'
@@ -1353,6 +1354,7 @@ class RestockCore:
             dx, dy = mx - sx, my - sy
             along, across = dx * ux + dy * uy, -dx * uy + dy * ux
             if abs(across) > st.dock_spot_across_m or abs(along) > along_max:
+                self._gate_misses.append((along, across))
                 return False
             # seen from the spotting place, nearer in bearing to ours than to any other
             b = math.atan2(my - py, mx - px)
@@ -1470,6 +1472,7 @@ class RestockCore:
         got = ([], [])
         self._match_fits = []
         gate = self._spot_gate(pose)
+        self._gate_misses = []
         for radius, unique in tiers:
             self._match_fits = []
             got = self._match_frames(cam, msgs, expect, z, n0, radius, unique, alts,
@@ -1494,7 +1497,15 @@ class RestockCore:
                 qr_why = '; a QR code is seen but qr_size_m is not set'
             elif qrs['pts']:
                 qr_why = f'; {len(qrs["pts"])} QR sightings (need {st.dock_min_qr})'
-            return {'why': seen + (f' (else: {common})' if common else '') + qr_why,
+            miss = ''
+            if self._gate_misses:
+                # for the log: where the boxes it saw were, against where ours was spotted
+                al = float(np.median([m[0] for m in self._gate_misses]))
+                ac = float(np.median([m[1] for m in self._gate_misses]))
+                miss = (f'; the boxes seen are {100 * al:+.0f} cm along / {100 * ac:+.0f} cm '
+                        f'across the line ours was spotted on (band: '
+                        f'{100 * st.dock_spot_across_m:.0f} cm across)')
+            return {'why': seen + (f' (else: {common})' if common else '') + qr_why + miss,
                     'turn': self._turn_hint(cam, msgs, expect),
                     'others': common == 'none of the boxes is where ours is'}
         mask_n, qr_n, qr_text, located = [], [], [], 0
@@ -1559,7 +1570,9 @@ class RestockCore:
                 n_img = wrap(n_mask + k * math.pi / 2)
         elif n_qr_ok is not None:
             n_img, how_img = n_qr_ok, 'QR plane'        # consistent sightings only
-        elif n_qr is not None and n_map is None:
+        elif n_qr is not None and n_map is None and box.level == 0:
+            # a floor box only: a shelf box stands square to its rack (one rough QR
+            # plane turned the robot 40 deg off a rack box in the sim)
             n_img, how_img = n_qr, 'QR plane (rough)'
         if n_img is not None and not faces_robot(n_img):
             n_img = None                                # not a face it can be looking at
