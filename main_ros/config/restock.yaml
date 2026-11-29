@@ -184,6 +184,12 @@ restock:
   opening_look_turn_deg: 15.0  # turned toward the logo (left of the opening, seen from inside)
   opening_near_m: 0.40       # m: Sendero stopped this close to that pose: read the logo there
   logo_scan_deg: 25.0        # no logo in view: look this much left, then right (0 = off)
+  # squaring up in front of the trailer: odometry = turn - drive - turn to the entrance
+  # pose (break-away turns); sendero = its Align action (slow turns stall the sim base)
+  dock_align_mode: odometry
+  dock_align_xy_m: 0.03      # m off the entrance pose (across; 2x along) that is square
+  dock_align_deg: 4.0        # deg off its heading that is square
+  dock_align_tries: 3        # moves, then it enters from where it is
 
   # ── which box ────────────────────────────────────────────────────────────
   max_far_range: 3.0         # m, farther sightings are ignored (seen again from a closer viewpoint)

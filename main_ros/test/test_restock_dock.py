@@ -598,6 +598,16 @@ def test_deliver_only_starts_with_the_forks_up_and_ends_after_the_set_down(tmp_p
     assert not ports.carrying
 
 
+def test_the_trailer_is_squared_up_by_odometry_turns_not_sendero_align(tmp_path):
+    """Read the logo at an opening (the robot stands turned off the entrance), then
+    turn - drive - turn to the entrance pose: no Align goal (its slow in-place turns
+    stall the sim base)."""
+    core, ports, box, known = _deliver_with_unknown_docks(tmp_path)
+    assert core.done and box.state == 'dock', ports.logs[-25:]
+    assert not any(c[0] == 'align' for c in ports.calls), ports.calls
+    assert any('square to the soriene trailer' in t for t in ports.logs), ports.logs[-25:]
+
+
 def test_deliver_only_with_an_unknown_company_stops_with_an_error(tmp_path):
     core, ports = make(tmp_path, [], debug_carry='acme')
     T.run(core, ports)

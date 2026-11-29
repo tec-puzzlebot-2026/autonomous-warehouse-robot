@@ -230,6 +230,13 @@ class RestockSettings:
     # Where boxes go: 'docks' = the company's dock (the drop zone only when there is
     # none, or the QR cannot be read); 'drop_zone' = every box to the drop zone.
     deliver_to: str = 'docks'
+    # Squaring up in front of a trailer: 'odometry' = turn - drive - turn to the entrance
+    # pose (break-away turns, like the box docking), again while more than these off;
+    # 'sendero' = Sendero's Align action (its slow in-place turns stall the sim base).
+    dock_align_mode: str = 'odometry'
+    dock_align_xy_m: float = 0.03
+    dock_align_deg: float = 4.0
+    dock_align_tries: int = 3
     # Debug (launch deliver_only:=<company>): the run starts as if a box of that company
     # were on the forks. No real box: the lift goes up to debug_carry_height_mm, the robot
     # goes straight to delivery and the run ends after the set-down.
@@ -2097,10 +2104,11 @@ class RestockCore:
         self._move_to(odom, px, py, heading, lambda: self._goto('BOX_LOOK', stage='near'),
                       'dock move')
 
-    def _move_to(self, pose, px, py, heading, ok, what):
+    def _move_to(self, pose, px, py, heading, ok, what, fail=None):
         """Turn - drive - turn by odometry to (px, py) facing `heading` (pose's frame)."""
         t = self.s.drive_timeout_s
-        fail = lambda r: self._box_end('failed', r)      # noqa: E731
+        if fail is None:
+            fail = lambda r: self._box_end('failed', r)      # noqa: E731
         dx, dy = px - pose[0], py - pose[1]
         run = math.hypot(dx, dy)
         to_p = wrap(math.atan2(dy, dx) - pose[2]) if run > 0.02 else 0.0
@@ -2110,7 +2118,7 @@ class RestockCore:
 
         def turn_to_face():
             self._await(self.p.rotate(wrap(heading - pose[2] - to_p)), t, ok, fail,
-                        f'{what}: face the box')
+                        f'{what}: final turn')
 
         def drive():
             if abs(run) <= 0.02:
@@ -2646,17 +2654,54 @@ class RestockCore:
                   lambda r: self._goto('FLOOR_GO', why=f'other dock unreachable ({r})'),
                   'to the next dock')
 
-    def _enter_DOCK_ALIGN(self, dock=None):
+    def _enter_DOCK_ALIGN(self, dock=None, tries=0):
+        """Square up in front of the trailer: turn - drive - turn by odometry to the
+        entrance pose (Planisferio says where we are), the same moves as the box docking
+        (a turn in place gets the break-away speed: the sim base does not turn slower).
+        Again while more than dock_align_xy_m / dock_align_deg off (dock_align_tries).
+        dock_align_mode 'sendero': Sendero's Align action instead."""
         d = self.world.docks[dock]
         self.ph['dock'] = dock
         self.detail = f'{self.box.id}: squaring up to the {dock} trailer'
-        mouth_d = 0.35
-        mouth = (d.entrance[0] + mouth_d * math.cos(d.entrance[2]),
-                 d.entrance[1] + mouth_d * math.sin(d.entrance[2]), wrap(d.entrance[2] + math.pi))
-        self._await(self.p.align(mouth, mouth_d, self.s.profile_carrying), self.s.align_timeout_s,
-                    lambda: self._goto('DOCK_IN', dock=dock),
-                    lambda r: (self._event(f'{r}; entering from the entrance pose'),
-                               self._goto('DOCK_IN', dock=dock)), 'dock align')
+        if str(self.s.dock_align_mode).lower() == 'sendero':
+            mouth_d = 0.35
+            mouth = (d.entrance[0] + mouth_d * math.cos(d.entrance[2]),
+                     d.entrance[1] + mouth_d * math.sin(d.entrance[2]),
+                     wrap(d.entrance[2] + math.pi))
+            self._await(self.p.align(mouth, mouth_d, self.s.profile_carrying),
+                        self.s.align_timeout_s, lambda: self._goto('DOCK_IN', dock=dock),
+                        lambda r: (self._event(f'{r}; entering from the entrance pose'),
+                                   self._goto('DOCK_IN', dock=dock)), 'dock align')
+            return
+        pose = self.p.slam_pose()
+        if pose is None:
+            self._event(f'{self.box.id}: no Planisferio pose: entering from here')
+            self._goto('DOCK_IN', dock=dock)
+            return
+        ex, ey, eth = d.entrance
+        c, s_ = math.cos(eth), math.sin(eth)
+        along = (pose[0] - ex) * c + (pose[1] - ey) * s_
+        side = -(pose[0] - ex) * s_ + (pose[1] - ey) * c
+        yaw = wrap(pose[2] - eth)
+        off = (f'{100 * along:+.1f} cm along, {100 * side:+.1f} cm across, '
+               f'{math.degrees(yaw):+.1f} deg')
+        if abs(side) <= self.s.dock_align_xy_m and abs(along) <= 2 * self.s.dock_align_xy_m \
+                and abs(yaw) <= math.radians(self.s.dock_align_deg):
+            self._event(f'{self.box.id}: square to the {dock} trailer ({off})')
+            self._goto('DOCK_IN', dock=dock)
+            return
+        if tries >= self.s.dock_align_tries:
+            self._event(f'{self.box.id}: still {off} off the {dock} entrance after {tries} '
+                        'moves: entering from here')
+            self._goto('DOCK_IN', dock=dock)
+            return
+        self._event(f'{self.box.id}: squaring up to the {dock} trailer ({off} off the '
+                    'entrance pose)')
+        self._move_to(pose, ex, ey, eth,
+                      lambda: self._goto('DOCK_ALIGN', dock=dock, tries=tries + 1),
+                      'dock align',
+                      fail=lambda r: (self._event(f'{r}; entering from here'),
+                                      self._goto('DOCK_IN', dock=dock)))
 
     def _dock_in_distance(self, dock):
         d = self.world.docks[dock]
