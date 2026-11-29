@@ -237,6 +237,14 @@ class RestockSettings:
     dock_align_xy_m: float = 0.03
     dock_align_deg: float = 4.0
     dock_align_tries: int = 3
+    # Several boxes in one trailer: the first at the dock's inside point, each next one
+    # dock_slot_gap in front of the last (the run remembers what it delivered). A trailer
+    # is full when the next box would not be dock_min_inside_m past its mouth (the mouth
+    # is dock_entrance_standoff_m in from the entrance pose, docks.py): that box goes to
+    # the drop zone instead.
+    dock_slot_gap: float = 0.03
+    dock_min_inside_m: float = 0.02
+    dock_entrance_standoff_m: float = 0.35
     # Debug (launch deliver_only:=<company>): the run starts as if a box of that company
     # were on the forks. No real box: the lift goes up to debug_carry_height_mm, the robot
     # goes straight to delivery and the run ends after the set-down.
@@ -546,6 +554,9 @@ class RestockCore:
         w.drop_zone = z
         self._event(f'drop zone found: ArUco {z.marker_id} seen now, zone at '
                     f'({z.center[0]:.2f}, {z.center[1]:.2f})')
+        if w.docks:
+            self._event('trailer capacity (boxes one behind the other): ' + ', '.join(
+                f'{c} {self._dock_capacity(d)}' for c, d in sorted(w.docks.items())))
         show = getattr(self.p, 'show_zones', None)
         if show:
             show(w.zones)
@@ -2670,6 +2681,16 @@ class RestockCore:
         dock_align_mode 'sendero': Sendero's Align action instead."""
         d = self.world.docks[dock]
         self.ph['dock'] = dock
+        if tries == 0:
+            _, k, fits = self._dock_slot(dock)
+            if not fits:
+                self._event(f'{self.box.id}: the {dock} trailer is full ({k} boxes in it)')
+                self._goto('FLOOR_GO', why=f'the {dock} trailer is full')
+                return
+            if k:
+                short = 100 * k * (self.spec.depth + self.s.dock_slot_gap)
+                self._event(f'{self.box.id}: {k} box(es) already in the {dock} trailer: '
+                            f'this one goes {short:.0f} cm short of the first')
         self.detail = f'{self.box.id}: squaring up to the {dock} trailer'
         if str(self.s.dock_align_mode).lower() == 'sendero':
             mouth_d = 0.35
@@ -2711,10 +2732,39 @@ class RestockCore:
                       fail=lambda r: (self._event(f'{r}; entering from here'),
                                       self._goto('DOCK_IN', dock=dock)))
 
+    def _dock_count(self, dock):
+        """Boxes this run already left in that trailer."""
+        return sum(1 for b in self.boxes if b is not self.box and b.dock == dock
+                   and b.status in ('in_dock', 'delivered'))
+
+    def _dock_slot(self, dock):
+        """Where the next box goes in that trailer (x, y), its slot number, and whether
+        it still fits (its near face dock_min_inside_m past the mouth)."""
+        d = self.world.docks[dock]
+        k = self._dock_count(dock)
+        th = d.entrance[2]
+        step = self.spec.depth + self.s.dock_slot_gap
+        x = d.inside[0] - k * step * math.cos(th)
+        y = d.inside[1] - k * step * math.sin(th)
+        along = (x - d.entrance[0]) * math.cos(th) + (y - d.entrance[1]) * math.sin(th)
+        past_mouth = along - self.spec.depth / 2 - self.s.dock_entrance_standoff_m
+        return (x, y), k, past_mouth >= self.s.dock_min_inside_m
+
+    def _dock_capacity(self, d):
+        """How many boxes fit one behind the other in trailer d (Dock)."""
+        th = d.entrance[2]
+        along0 = (d.inside[0] - d.entrance[0]) * math.cos(th) + \
+            (d.inside[1] - d.entrance[1]) * math.sin(th)
+        room = along0 - self.spec.depth / 2 - self.s.dock_entrance_standoff_m \
+            - self.s.dock_min_inside_m
+        return max(0, int(room // (self.spec.depth + self.s.dock_slot_gap)) + 1) \
+            if room >= 0 else 0
+
     def _dock_in_distance(self, dock):
         d = self.world.docks[dock]
+        (x, y), _, _ = self._dock_slot(dock)
         here = self.p.slam_pose() or d.entrance
-        dist = math.hypot(d.inside[0] - here[0], d.inside[1] - here[1])
+        dist = math.hypot(x - here[0], y - here[1])
         return max(0.0, dist - (self.s.robot_front_x + self.s.carry_gap + self.spec.depth / 2))
 
     def _enter_DOCK_IN(self, dock=None, tries=0):

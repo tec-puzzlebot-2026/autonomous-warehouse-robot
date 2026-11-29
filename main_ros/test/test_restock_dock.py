@@ -637,3 +637,37 @@ def test_sendero_stopping_short_of_a_known_dock_is_taken_over(tmp_path):
                for t in ports.logs), ports.logs[-25:]
     assert core.done and held.state == 'dock', ports.logs[-25:]
     assert ports.world_docks['walnut'].contains(held.x, held.y)
+
+
+def _deliver_after(tmp_path, already):
+    """deliver_only walnut with `already` walnut boxes left in that trailer earlier in
+    the run."""
+    core, ports = make(tmp_path, [], debug_carry='walnut')
+    for k in range(already):
+        core.boxes.append(rc.Box(f'old_{k}', 0.0, 0.0, 0, company='walnut',
+                                 status='delivered', dock='walnut'))
+    held = T.SimBox(0.0, 0.0, 0.0, 0, 'walnut')
+    held.state = 'carried'
+    ports.carried = held
+    T.run(core, ports)
+    return core, ports, held
+
+
+def test_a_second_box_in_the_same_trailer_goes_one_box_short_of_the_first(tmp_path):
+    first = _deliver_after(tmp_path / 'a', 0)[2]
+    core, ports, second = _deliver_after(tmp_path / 'b', 1)
+    assert core.done and second.state == 'dock', ports.logs[-20:]
+    d = ports.world_docks['walnut']
+    th = d.entrance[2]
+
+    def along(b):
+        return (b.x - d.entrance[0]) * math.cos(th) + (b.y - d.entrance[1]) * math.sin(th)
+    step = core.spec.depth + core.s.dock_slot_gap
+    assert abs((along(first) - along(second)) - step) < 0.02, (along(first), along(second))
+    assert any('1 box(es) already in the walnut trailer' in t for t in ports.logs)
+
+
+def test_a_full_trailer_sends_the_box_to_the_drop_zone(tmp_path):
+    core, ports, held = _deliver_after(tmp_path, 8)
+    assert any('the walnut trailer is full' in t for t in ports.logs), ports.logs[-20:]
+    assert held.state == 'floor'

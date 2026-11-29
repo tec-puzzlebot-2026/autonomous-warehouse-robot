@@ -190,6 +190,12 @@ restock:
   dock_align_xy_m: 0.03      # m off the entrance pose (across; 2x along) that is square
   dock_align_deg: 4.0        # deg off its heading that is square
   dock_align_tries: 3        # moves, then it enters from where it is
+  # several boxes in one trailer: the first at the dock's inside point, each next one a
+  # box depth + dock_slot_gap nearer the mouth (the run remembers what it delivered);
+  # full = the next one would stick out of the mouth: that box goes to the drop zone
+  dock_slot_gap: 0.03        # m between two boxes in a trailer
+  dock_min_inside_m: 0.02    # m, a box's near face at least this past the mouth
+  dock_entrance_standoff_m: 0.35   # m, entrance pose -> mouth (docks.py entrance_standoff)
 
   # ── which box ────────────────────────────────────────────────────────────
   max_far_range: 3.0         # m, farther sightings are ignored (seen again from a closer viewpoint)
