@@ -142,6 +142,17 @@ class RestockSettings:
     dock_track_m: float = 0.40         # ... while Sendero drives (the sighting is rough)
     dock_match_far_m: float = 0.60     # first look: the nearest box this close, if unique
     dock_match_near_m: float = 0.10    # ... once a look has measured it
+    # Where the box was spotted from far away is rough ALONG the line of sight it was
+    # seen on (its range comes from its size in the image), but exact SIDEWAYS (its
+    # bearing). Until the first look has measured it, a box is ours only inside that
+    # band: at most dock_spot_across_m sideways of the spotting ray, and along it at most
+    # dock_spot_range_frac of the spotting range (at least dock_spot_along_min_m). A
+    # neighbour beside it on the rack is never taken for it, even when ours is missed.
+    dock_spot_across_m: float = 0.12
+    dock_spot_range_frac: float = 0.40
+    dock_spot_along_min_m: float = 0.12
+    # 'turn to the box in the image': only toward a box this close in bearing to ours
+    dock_hint_deg: float = 15.0
     dock_roll_m: float = 0.04          # after the first look: this close to the face line
     dock_roll_deg: float = 12.0        # and this square, roll along it; else turn-drive-turn
     dock_in_m: float = 0.03            # at the pre-pose: this close and square to roll in
@@ -422,7 +433,7 @@ class RestockCore:
     def _new_dock():
         """State of the vision docking of the current box (box_dock.py)."""
         return {'moves': 0, 'backoffs': 0, 'turns': 0, 'line': None, 'line_map': None,
-                'qr': {}, 'lidar': None, 'gap': None, 'map_yaw': None}
+                'qr': {}, 'lidar': None, 'gap': None, 'map_yaw': None, 'spot': None}
 
     def _vision_mode(self):
         return str(self.s.approach_mode).lower() == 'vision'
@@ -1006,8 +1017,9 @@ class RestockCore:
         cam, pose = self.p.camera(), self.p.slam_pose()
         if cam is None or pose is None:
             return None
-        best = None
+        best, best_frame = None, []
         for _, d in self._messages('box_far'):
+            frame_seen = []
             boxes = [b[:4] for b in d.get('all') or []
                      if len(b) < 5 or float(b[4]) >= self.s.min_far_conf]
             if not boxes and d.get('found') and d.get('box') \
@@ -1022,12 +1034,17 @@ class RestockCore:
                     sg = self._width_sighting(cam, pose, image_box, frame, sg)
                 if sg.distance > self.s.max_far_range or self.world.in_dock(sg.x, sg.y):
                     continue
+                frame_seen.append((sg.x, sg.y))
                 if self._known_box(sg.x, sg.y, sg.level):
                     continue
                 if best is None or sg.distance < best.distance:
-                    best = sg
+                    best, best_frame = sg, frame_seen
         if best is None:
             return None
+        # the other boxes in the same image as it (distinct boxes, placed with the same
+        # pose and the same errors): the docking never takes one of them for this box
+        self._far_others = [(x, y) for x, y in best_frame
+                            if math.hypot(x - best.x, y - best.y) > 0.05]
         return Box(id=f'box_{len(self.boxes) + 1:02d}', x=best.x, y=best.y, level=best.level,
                    viewpoint=self.idx)
 
@@ -1066,9 +1083,10 @@ class RestockCore:
             return
         n0 = wrap(box.yaw - pose[2]) if box.yaw is not None else math.atan2(-rel[1], -rel[0])
         z = self._level_z(box.level)
+        gate = self._spot_gate(pose) or (lambda c: True)
         t, d = msgs[-1]
         frame = d.get('frame') or [2 * cam.cx, 2 * cam.cy]
-        best = None
+        near = []
         for c in self._candidates(d, frame):
             if c['weak']:
                 continue
@@ -1077,11 +1095,12 @@ class RestockCore:
                 continue
             ctr = BD.box_center(f, self.spec.depth)
             err = self._match_error(ctr, expect)
-            if err <= st.dock_track_m and (best is None or err < best[0]):
-                best = (err, ctr)
-        if best is None:
-            return
-        mx, my = G.transform_point(pose, best[1])
+            if err <= st.dock_track_m and gate(ctr):
+                near.append((err, ctr))
+        near.sort(key=lambda e: e[0])
+        if not near or (len(near) > 1 and near[1][0] <= 1.5 * near[0][0] + 0.05):
+            return                       # nothing, or two boxes about as near: no update
+        mx, my = G.transform_point(pose, near[0][1])
         k = 0.3
         box.x += k * (mx - box.x)
         box.y += k * (my - box.y)
@@ -1152,10 +1171,25 @@ class RestockCore:
         BOX_LOOK again, BOX_ROLL in to the hand-off gap, PICK."""
         box, st = self.box, self.s
         self.dock = self._new_dock()
+        here = self.p.slam_pose()
+        if here is not None:
+            # where the box was spotted, and the line of sight it was spotted on
+            dx, dy = box.x - here[0], box.y - here[1]
+            r = math.hypot(dx, dy)
+            if r > 1e-3:
+                self.dock['spot'] = (box.x, box.y, dx / r, dy / r, r, here[0], here[1])
+        self.dock['others'] = list(getattr(self, '_far_others', []) or [])
+        self._far_others = []
         if box.yaw is None and (box.level > 0 or self._in_rack(box)):
             # in a rack (or against a wall): picked by the face toward the free floor
             box.yaw = self._snap_yaw(open_direction(self.world.grid, box.x, box.y))
             self.dock['map_yaw'] = self._rack_axis(box)
+            if self.dock['map_yaw'] is None and box.level > 0:
+                # the racks stand square to the walls: a shelf box spotted at a rack's
+                # corner (the map's direction there is diagonal) is still faced square,
+                # on the map axis nearest to that direction. Sendero then stops right in
+                # front of it, not at a slant from where a neighbour looks more frontal.
+                box.yaw = wrap(round(box.yaw / (math.pi / 2)) * (math.pi / 2))
         # The detector keeps running on the way (warm, frames ready at the stop); what it
         # sees while Sendero drives is not used.
         self._vision(st.dock_stream, quiet=st.approach_vision_off)
@@ -1289,6 +1323,35 @@ class RestockCore:
             add(b, None, True)
         return out
 
+    def _spot_gate(self, pose):
+        """Before the first look measured the box: a test(ctr) for a detected box center
+        (base_link of `pose`) - inside the band around the spotting ray where ours can be
+        (dock_spot_*). None once a look has measured it, or without a spot."""
+        spot = self.dock.get('spot') if self.dock else None
+        if spot is None or self.dock.get('line') is not None or pose is None:
+            return None
+        sx, sy, ux, uy, r, px, py = spot
+        st = self.s
+        along_max = max(st.dock_spot_along_min_m, st.dock_spot_range_frac * r)
+        b_ours = math.atan2(uy, ux)
+        # the boxes seen in the same image as ours, by their bearing from where they were
+        # seen (exact; their ranges are not). One nearly behind ours on the same line of
+        # sight cannot be told apart by bearing: the band and the nearest match decide.
+        b_others = [math.atan2(oy - py, ox - px) for ox, oy in self.dock.get('others') or []]
+        b_others = [b for b in b_others if abs(wrap(b - b_ours)) > math.radians(2.0)]
+
+        def ok(ctr):
+            mx, my = G.transform_point(pose, ctr)
+            dx, dy = mx - sx, my - sy
+            along, across = dx * ux + dy * uy, -dx * uy + dy * ux
+            if abs(across) > st.dock_spot_across_m or abs(along) > along_max:
+                return False
+            # seen from the spotting place, nearer in bearing to ours than to any other
+            b = math.atan2(my - py, mx - px)
+            mine = abs(wrap(b - b_ours))
+            return all(abs(wrap(b - bo)) > mine for bo in b_others)
+        return ok
+
     @staticmethod
     def _match_error(seen, expect):
         """How far a detected box (base_link center) is from where we track ours: the
@@ -1347,7 +1410,7 @@ class RestockCore:
             ph['look_until'] = now + max(st.dock_look_max_s - st.dock_look_s, 0.5)
             return
         if m.get('why'):
-            self._look_failed(ph['stage'], m['why'], m.get('turn'))
+            self._look_failed(ph['stage'], m['why'], m.get('turn'), m.get('others', False))
             return
         if ph['stage'] != 'far' and not ph['extended'] and m['spread'] > st.dock_near_spread_m:
             # a scattered look at the pre-pose (few or noisy frames): more frames first
@@ -1398,15 +1461,18 @@ class RestockCore:
             alts.insert(0, wrap(q - pose[2]))
         got = ([], [])
         self._match_fits = []
+        gate = self._spot_gate(pose)
         for radius, unique in tiers:
             self._match_fits = []
-            got = self._match_frames(cam, msgs, expect, z, n0, radius, unique, alts)
+            got = self._match_frames(cam, msgs, expect, z, n0, radius, unique, alts,
+                                     gate=gate)
             if len(got[0]) >= st.dock_min_frames:
                 break
         matched, why = got
         qr_msgs = self._messages('qr')
         qrs = self._qr_points(cam, qr_msgs, expect, n_map if n_map is not None else n0,
-                              st.dock_match_far_m if not self.dock.get('line') else radius)
+                              st.dock_match_far_m if not self.dock.get('line') else radius,
+                              gate=gate)
         with_box = sum(1 for _, d in msgs if d.get('found') or d.get('all') or d.get('weak')
                        or d.get('weak_target'))
         if len(matched) < max(st.dock_min_frames, 0.25 * with_box):
@@ -1421,7 +1487,8 @@ class RestockCore:
             elif qrs['pts']:
                 qr_why = f'; {len(qrs["pts"])} QR sightings (need {st.dock_min_qr})'
             return {'why': seen + (f' (else: {common})' if common else '') + qr_why,
-                    'turn': self._turn_hint(cam, msgs, expect)}
+                    'turn': self._turn_hint(cam, msgs, expect),
+                    'others': common == 'none of the boxes is where ours is'}
         mask_n, qr_n, qr_text, located = [], [], [], 0
         for t, c, frame in matched:
             if c.get('polygon'):
@@ -1566,7 +1633,7 @@ class RestockCore:
         est = getattr(self, 'qr_size_seen', [])
         return float(np.median(est)) if est else None
 
-    def _qr_points(self, cam, qr_msgs, expect, normal, radius):
+    def _qr_points(self, cam, qr_msgs, expect, normal, radius, gate=None):
         """The QR codes of this look near where our box is: {'pts': [(x, y, z, normal,
         quad, text)], 'size': the side used, or None}. Without a size they are placed at
         a nominal 5 cm, only to match them to the box (and to measure their size)."""
@@ -1589,6 +1656,8 @@ class RestockCore:
                     continue
                 n = r[3] if r[3] is not None else normal
                 ctr = (r[0] - half * math.cos(n), r[1] - half * math.sin(n))
+                if gate is not None and not gate(ctr):
+                    continue                      # a neighbour's code
                 if self._match_error(ctr, expect) <= radius:
                     out.append((r[0], r[1], r[2], r[3], quad, text))
         return {'pts': out, 'size': size}
@@ -1698,7 +1767,8 @@ class RestockCore:
                 + qr_note)
         return {'line': line, 'line_map': line_map, 'text': text, 'spread': spread}
 
-    def _match_frames(self, cam, msgs, expect, z, n0, radius, unique, normals=()):
+    def _match_frames(self, cam, msgs, expect, z, n0, radius, unique, normals=(),
+                      gate=None):
         """([(t, candidate, frame)], [why]) of the frames in which our box is found: the
         candidate nearest to where we track it (_match_error) within `radius`; unique:
         and no other candidate nearly as near (no mix-up with a neighbour). Each is fitted
@@ -1717,7 +1787,10 @@ class RestockCore:
                     f = None
                 if f is None:
                     continue
-                err = self._match_error(BD.box_center(f, self.spec.depth), expect)
+                ctr = BD.box_center(f, self.spec.depth)
+                if gate is not None and not gate(ctr):
+                    continue                  # not where ours was spotted: a neighbour
+                err = self._match_error(ctr, expect)
                 errs.append((err + (0.03 if c['weak'] else 0.0), c, f))
             errs.sort(key=lambda ec: ec[0])
             ok = errs and errs[0][0] <= radius and (
@@ -1840,21 +1913,40 @@ class RestockCore:
             for c in self._candidates(d, frame):
                 x1, y1, x2, y2 = c['box']
                 b = cam.bearing(0.5 * (x1 + x2), y2)
+                if abs(wrap(b - want)) > math.radians(self.s.dock_hint_deg):
+                    continue                  # a neighbour, not a cut-off view of ours
                 if best is None or abs(wrap(b - want)) < abs(wrap(best - want)):
                     best = b
             if best is not None:
                 seen.append(best)
         return BD.circular_median(seen) if len(seen) >= 2 else None
 
-    def _look_failed(self, stage, why, turn=None):
+    def _look_failed(self, stage, why, turn=None, others=False):
         """No measurement from this look. turn: the bearing of a box in the image that
-        could be ours (cut by the image's side, or off where we track it)."""
+        could be ours (cut by the image's side, or off where we track it). others: boxes
+        were seen, but none where ours should be."""
         box, st = self.box, self.s
         if stage != 'far' and self.dock.get('line') is not None:
-            # the measurement from the Sendero stop, carried by odometry, is still good
-            self._event(f'{box.id}: no measurement at the pre-pose ({why}): rolling in on '
-                        f'the one from the Sendero stop (pick_back measures again)')
-            self._roll(self._a_goal(st.dock_handoff_gap), 'pick')
+            if not others:
+                # the detectors missed it (nothing in the image where ours should be):
+                # the measurement from the Sendero stop, carried by odometry, holds
+                self._event(f'{box.id}: no measurement at the pre-pose ({why}): rolling in '
+                            f'on the one from the Sendero stop (pick_back measures again)')
+                self._roll(self._a_goal(st.dock_handoff_gap), 'pick')
+                return
+            # boxes in view, none where ours is: the first look may have been of another
+            # box. Never roll in on it: step back and look again, else give the box up.
+            if self.dock['backoffs'] < 1:
+                self.dock['backoffs'] += 1
+                self._event(f'{box.id}: at the pre-pose no box is where ours should be '
+                            f'({why}): backing off {100 * st.dock_backoff_m:.0f} cm to look '
+                            f'again')
+                self._await(self.p.drive_straight(-st.dock_backoff_m), st.drive_timeout_s,
+                            lambda: self._goto('BOX_LOOK', stage='near'),
+                            lambda r: self._box_end('failed', r), 'dock: back off')
+                return
+            self._box_end('lost', f'the box measured from the Sendero stop is not there '
+                                  f'({why})')
             return
         pose = self.p.slam_pose()
         if turn is not None and abs(turn) > math.radians(6) and self.dock['turns'] < 2:

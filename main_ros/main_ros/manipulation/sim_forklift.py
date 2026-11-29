@@ -79,10 +79,14 @@ class LiftModel:
         return True
 
     def stop(self):
+        """Hold the lift where it is. Like forklift_operate on the robot: STOPPED is said
+        once, then the lift reports READY_STOPPED again (pick_back waits for that before
+        a new pick)."""
         if self.height is not None:
             self.command = self.height
         self.goal = None
-        self.state = 'STOPPED'
+        self.events.append('STOPPED')
+        self.state = 'READY_STOPPED'
 
     def step(self, now, dt):
         """Advance the ramp; returns the command to send (mm) or None."""

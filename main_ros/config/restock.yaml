@@ -93,6 +93,14 @@ restock:
   dock_match_near_m: 0.10    # ... once a look has measured it
   dock_match_far_m: 0.60     # first look: the nearest box this close, if it is the only one
   dock_track_m: 0.40         # m, while Sendero drives: frames refine where the box is
+  # Until the first look has measured the box, a detection is ours only inside the band
+  # around the line of sight it was spotted on (its bearing is exact, its range rough),
+  # and nearer in bearing to ours than to any box spotted in the same image: a neighbour
+  # on the rack is never taken for it, even when ours is not detected.
+  dock_spot_across_m: 0.12   # m sideways of that line of sight
+  dock_spot_range_frac: 0.40 # along it: this share of the spotting range ...
+  dock_spot_along_min_m: 0.12  # ... and at least this
+  dock_hint_deg: 15.0        # 'turn to the box in the image': only one this near ours
   dock_roll_m: 0.04          # m / deg: after the first look this close to the line, roll
   dock_roll_deg: 12.0        # along it; farther: turn - drive - turn onto it
   dock_in_m: 0.03            # m / deg: at the pre-pose this close, roll in; else move again

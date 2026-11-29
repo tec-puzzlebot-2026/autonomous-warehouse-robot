@@ -415,3 +415,78 @@ def test_roll_log_lines(tmp_path):
     lines = [t for t in ports.logs if ' roll: ' in t]
     assert lines and all('-> v ' in t and 'cm to go' in t for t in lines), lines
     assert any('stopped: face' in t and '(odometry' in t for t in ports.logs)
+
+
+def _stop_at_a_slant(core, ports, ours, dx, dy, heading_deg):
+    """Sendero ends its leg at (ours + dx, dy), turned heading_deg: the oblique stop of
+    the Isaac run where the robot locked onto a neighbour."""
+    plain = ports.navigate
+
+    def navigate(pose, profile):
+        if core.phase == 'APPROACH':
+            ports.pose = [ours.x + dx, ours.y + dy, math.radians(heading_deg)]
+            return T.Handle(ports, 0.5)
+        return plain(pose, profile)
+    ports.navigate = navigate
+
+
+def _missed_in_first_look(core, ports, box):
+    """The detectors (and the QR reader) do not see `box` in the first look at the Sendero
+    stop (a box at a slant, a weak detection); every other box they do see."""
+    seen = {'n': 0, 'ph': None}
+    plain = ports._visible
+
+    def first_look():
+        if core.phase == 'BOX_LOOK' and core.ph.get('stage') == 'far' and \
+                not core.dock.get('line'):
+            if seen['ph'] is not core.ph:
+                seen['ph'], seen['n'] = core.ph, seen['n'] + 1
+            return seen['n'] <= 1
+        return False
+    ports._visible = lambda r: [v for v in plain(r) if not (first_look() and v[1] is box)]
+
+
+def test_a_neighbour_on_the_rack_is_never_taken_for_ours(tmp_path):
+    """The Isaac run: Sendero stopped at a slant, ours was not detected in the first look,
+    the box 30 / 54 cm to its right was - and the robot squared up to that one. The
+    neighbour is outside the band where ours was spotted: never ours."""
+    for gap in (0.30, 0.54):
+        d = tmp_path / f'g{int(100 * gap)}'
+        d.mkdir()
+        ours = T.box_on_rack('soriene')
+        other = T.SimBox(ours.x + gap, ours.y, ours.yaw, ours.level, 'walnut')
+        core, ports = make(d, [ours, other])
+        _stop_at_a_slant(core, ports, ours, -0.59, -0.58, 36.7)
+        _missed_in_first_look(core, ports, ours)
+        T.run(core, ports, stop_when=lambda: core.phase in ('POST_PICK', 'RESUME_GO'))
+        assert not any('+113' in t or '+89' in t for t in ports.logs), ports.logs[-20:]
+        assert core.phase == 'POST_PICK' and ports.carried is ours, (gap, ports.logs[-20:])
+        first_pick_ok(ports)
+
+
+def test_at_the_pre_pose_another_box_in_view_is_not_rolled_in_on(tmp_path):
+    """At the pre-pose the detectors see a box, but not where ours should be: the robot
+    does not roll in on the first look's measurement, it backs off and looks again."""
+    ours = T.box_on_rack('soriene')
+    other = T.SimBox(ours.x + 0.20, ours.y, ours.yaw, ours.level, 'walnut')
+    core, ports = make(tmp_path, [ours, other])
+    plain = ports._visible
+    hid = {'n': 0}
+
+    def visible(r):
+        out = plain(r)
+        if core.phase == 'BOX_LOOK' and core.ph.get('stage') == 'near' and hid['n'] < 1:
+            return [v for v in out if v[1] is not ours]
+        return out
+    ports._visible = visible
+    orig = core._look_failed
+
+    def look_failed(*a, **k):
+        hid['n'] += 1
+        return orig(*a, **k)
+    core._look_failed = look_failed
+    T.run(core, ports, stop_when=lambda: core.phase in ('POST_PICK', 'RESUME_GO'))
+    assert not any('rolling in on the one from the Sendero stop' in t for t in ports.logs)
+    assert any('no box is where ours should be' in t for t in ports.logs), ports.logs[-20:]
+    assert core.phase == 'POST_PICK' and ports.carried is ours, ports.logs[-20:]
+    first_pick_ok(ports)

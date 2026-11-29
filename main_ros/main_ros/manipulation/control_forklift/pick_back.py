@@ -63,7 +63,7 @@ class PhysicalPickBack(Node):
         self.samples, self.arrivals = {}, {}
         self.observations = deque(maxlen=2000)
         self.last_image_stamp = -1.
-        self.start_at = self.phase_started = time.monotonic()
+        self.start_at = self.phase_started = self._now()
         self.last_notice = 0.
         self.phase, self.detail = "observando", "esperando sensores"
         self.origin = None
@@ -111,7 +111,7 @@ class PhysicalPickBack(Node):
         if self.phase != "esperando_ready" or msg.data != "Ready Pick Up":
             return
         self.enable_controls()
-        self.start_at = time.monotonic()
+        self.start_at = self._now()
         self.announce("observando", "Validando sensores y mandos tras recibir Ready Pick Up")
 
     @property
@@ -119,7 +119,7 @@ class PhysicalPickBack(Node):
         return self.phase in ("diagnostico", "completado", "abortado")
 
     def receive(self, key, msg):
-        now = time.monotonic()
+        now = self._now()
         self.samples[key], self.arrivals[key] = msg, now
         if key == "lift_state" and self.lift_goal is not None and now > self.lift_sent_at:
             if msg.data.startswith("GOAL_SENT "):
@@ -130,7 +130,7 @@ class PhysicalPickBack(Node):
     def announce(self, phase, detail):
         failed_phase = self.phase if phase == "abortado" else None
         self.phase, self.detail = phase, detail
-        self.phase_started, self.settle_started = time.monotonic(), None
+        self.phase_started, self.settle_started = self._now(), None
         payload = {"estado": phase, "detalle": detail, "nivel_mm": self.level_mm,
                    "avance_m": round(self.travel, 4), "carga_confirmada": self.load_confirmed,
                    "ejecucion": self.execute}
@@ -146,7 +146,7 @@ class PhysicalPickBack(Node):
 
     def fresh(self, key, age, stamped=False):
         msg = self.samples.get(key)
-        if msg is None or time.monotonic()-self.arrivals[key] > age:
+        if msg is None or self._now()-self.arrivals[key] > age:
             return None
         if stamped:
             stamp = stamp_seconds(msg.header.stamp)
@@ -184,7 +184,7 @@ class PhysicalPickBack(Node):
         self.drive_command()
         if self.execute and self.lift_goal is not None and not self.finished:
             if self.stop_client.service_is_ready():
-                self.stop_sent_at = time.monotonic()
+                self.stop_sent_at = self._now()
                 self.stop_future = self.stop_client.call_async(Trigger.Request())
             else:
                 self.get_logger().error("forklift/stop no disponible al abortar")
@@ -195,7 +195,7 @@ class PhysicalPickBack(Node):
         if not 0 <= height_mm <= self.cfg.lift_max_height_mm:
             raise ValueError("Meta de elevador fuera de carrera")
         self.lift_goal, self.lift_ack = height_mm, False
-        self.lift_sent_at = time.monotonic()
+        self.lift_sent_at = self._now()
         self.lift.publish(Float64(data=float(height_mm)))
 
     def lift_arrived(self):
@@ -210,8 +210,8 @@ class PhysicalPickBack(Node):
             self.settle_started = None
             return False
         if self.settle_started is None:
-            self.settle_started = time.monotonic()
-        return time.monotonic()-self.settle_started >= seconds
+            self.settle_started = self._now()
+        return self._now()-self.settle_started >= seconds
 
     def odom_metrics(self, msg):
         p, q = msg.pose.pose.position, msg.pose.pose.orientation
@@ -287,7 +287,7 @@ class PhysicalPickBack(Node):
             self.detail = "LiDAR detecta obstáculo antes de la caja"
             self.observations.clear()
             return
-        now = time.monotonic()
+        now = self._now()
         self.observations.append((now, forward, lateral))
         while self.observations and now-self.observations[0][0] > self.cfg.observation_seconds:
             self.observations.popleft()
@@ -336,7 +336,7 @@ class PhysicalPickBack(Node):
             if self.lidar_face(points, self.carry_reference_mm / 1000) is not None:
                 self.carry_hits += 1
                 self.static_hits = 0
-                self.last_carry_echo = time.monotonic()
+                self.last_carry_echo = self._now()
                 self.load_confirmed = self.carry_hits >= 3
             else:
                 self.carry_hits = 0
@@ -363,23 +363,34 @@ class PhysicalPickBack(Node):
             self.carry_hits = self.static_hits = 0
         if self.carry_hits >= 3:
             self.load_confirmed = True
-            self.last_carry_echo = time.monotonic()
+            self.last_carry_echo = self._now()
         if self.static_hits >= 3:
             self.abort("IR1 indica que la caja quedó fija al retroceder")
+
+    def _now(self):
+        """Seconds on the node's clock: the simulation's clock with use_sim_time (Isaac
+        runs slower than real time, so ages and time limits must be measured on its clock),
+        the system clock on the robot."""
+        return self.get_clock().now().nanoseconds * 1e-9
 
     def tick(self):
         if self.finished or self.phase == "esperando_ready":
             return
+        now = self._now()
+        if now <= 0.0:
+            return                  # use_sim_time and no /clock yet
+        if self.start_at <= 0.0:    # started before the first /clock message
+            self.start_at = self.phase_started = now
         try:
             self.update()
         except (ValueError, cv2.error) as exc:
             self.abort(str(exc))
-        if self.phase == "observando" and time.monotonic()-self.last_notice > 4:
-            self.last_notice = time.monotonic()
+        if self.phase == "observando" and self._now()-self.last_notice > 4:
+            self.last_notice = self._now()
             self.get_logger().info("observando: " + self.detail)
 
     def update(self):
-        now = time.monotonic()
+        now = self._now()
         limits = {"observando": 60, "ajustando_altura": 20, "insertando": 18,
                   "deteniendo": 4, "levantando": 20, "regresando": 25, "estabilizando": 4}
         if now-self.start_at > 120 or now-self.phase_started > limits[self.phase]:
@@ -560,9 +571,8 @@ def main(argv=None):
             node.abort("cancelado por operador")
         return 130 if interrupted else 0 if node.phase in ("diagnostico", "completado") else 1
     finally:
-        deadline = time.monotonic() + .3
-        if node.stop_future is not None:
-            deadline = node.stop_sent_at + 2.
+        # wall time here: the sim clock may already have stopped when this process ends
+        deadline = time.monotonic() + (2. if node.stop_future is not None else .3)
         while rclpy.ok() and time.monotonic() < deadline:
             node.drive_command()
             executor.spin_once(timeout_sec=.04)

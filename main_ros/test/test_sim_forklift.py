@@ -56,4 +56,7 @@ def test_stop_holds_where_it_is():
     m.stop()
     held = m.command
     run(m, 0.5, 2.0)
-    assert m.state == 'STOPPED' and m.command == held
+    assert m.command == held
+    # like the robot's forklift_operate: STOPPED once, then READY_STOPPED again, so a
+    # new pick_back (which waits for READY_STOPPED) can start
+    assert 'STOPPED' in m.events and m.state == 'READY_STOPPED'
