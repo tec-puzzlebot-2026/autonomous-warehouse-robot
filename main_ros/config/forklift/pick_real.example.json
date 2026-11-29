@@ -33,5 +33,6 @@
   "hsv_lower": [8, 27, 55],
   "hsv_upper": [40, 235, 255],
   "vision_mode": "bands",
-  "static_transforms": {}
+  "static_transforms": {},
+  "carry_sensor": "ir_cover"
 }

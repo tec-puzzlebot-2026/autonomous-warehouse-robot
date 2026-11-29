@@ -1,6 +1,11 @@
 """
 sim_ir_sensors.py — the forklift's two IR distance sensors in the Isaac warehouse sim
 ====================================================================================
+OPTIONAL. The simulation's pick does not use the IR sensors (config/forklift/
+pick_sim.json: carry_sensor "none", the lift reaching its height counts as the box
+picked); the real robot does (carry_sensor "ir_cover"). Run this only to try that check
+in the simulation, with carry_sensor "ir_cover" in pick_sim.json.
+
 Started with Isaac Sim (permanent): add  --exec <path to this file>  to the command that
 starts Isaac, e.g.
 
