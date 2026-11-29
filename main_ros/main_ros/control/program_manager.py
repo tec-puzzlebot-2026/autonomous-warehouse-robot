@@ -336,6 +336,9 @@ class ProgramManager(Node):
             ready = raw.get('ready', [])
             if isinstance(ready, dict):
                 ready = [ready]
+            # placeholders in the checks too (e.g. {'path': '{forklift_socket}'})
+            ready = [{k: (str(v).format(**self.placeholders) if isinstance(v, str) else v)
+                      for k, v in c.items()} for c in ready]
             steps.append(mc.Step(
                 name=raw['name'], cmd=cmd, ready=ready,
                 timeout=float(raw.get('timeout_s', 60.0)),
@@ -655,6 +658,8 @@ class ProgramManager(Node):
                     and time.monotonic() - c['wall'] < 5.0)
         if kind == 'message':
             return self._message_seen(value, topics)
+        if kind == 'path':                 # a file or socket exists (non-ROS programs)
+            return os.path.exists(os.path.expanduser(str(value)))
         self._log_line(f'unknown readiness check {check}')
         return False
 

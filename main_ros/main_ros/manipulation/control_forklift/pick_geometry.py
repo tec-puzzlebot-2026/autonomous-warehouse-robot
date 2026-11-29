@@ -119,8 +119,10 @@ class PickConfig:
             raise ValueError("IR1 quedaría fuera de rango al insertar; ajusta geometría/profundidad")
         if self.observation_seconds < 2:
             raise ValueError("Se requieren al menos 2 s de observación")
-        if self.cmd_vel_topic not in ("/cmd_vel_in", "/cmd_vel"):
-            raise ValueError("cmd_vel_topic debe ser /cmd_vel_in o /cmd_vel")
+        # a topic of its own (forklift_bridge relays it to the base): on the robot
+        # /cmd_vel_in and /cmd_vel already have publishers (Sendero, the relay)
+        if not self.cmd_vel_topic.startswith("/") or " " in self.cmd_vel_topic:
+            raise ValueError("cmd_vel_topic debe ser un tópico absoluto (p. ej. /cmd_vel_in)")
         if not self.base_frame or self.base_frame.startswith("/"):
             raise ValueError("base_frame inválido")
         for name in ("odom_topic", "scan_topic", "image_topic", "camera_info_topic"):

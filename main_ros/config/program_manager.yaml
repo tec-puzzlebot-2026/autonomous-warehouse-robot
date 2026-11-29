@@ -69,8 +69,17 @@ modes:
       cmd_vel_in: /cmd_vel_in               # through the velocity relay (limits, timeout)
       # The RPLidar is mounted with its 0 deg pointing backwards: laser_joint yaw = 180 deg.
       urdf_file: puzzlebot_real.urdf
-      # PickBox / SetDownBox: the placeholder until the real Tang + pick config are set up.
-      forklift_cmd: "ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:=false"
+      # Forklift (René's control_forklift): the Tang Nano 9K lift on USB serial, its lift
+      # calibration (forklift_calibrate wrote it on this robot) and the controller's
+      # local socket (forklift_controller owns the port, forklift_operate talks to it).
+      forklift_port: /dev/serial/by-id/usb-SIPEED_JTAG_Debugger_FactoryAIOT_Pro-if01-port0
+      forklift_calibration: ~/forklift_ws/calibracion_elevador.json
+      forklift_socket: /tmp/control_forklift-mission.sock
+      # PickBox / SetDownBox: the bridge runs pick_back (pick_real.json, the CAD numbers
+      # of the sim) on the real lift; pick_back drives on /forklift/pick_cmd_vel and the
+      # bridge copies it to the relay (/cmd_vel_in). Without the forklift:
+      #   forklift_cmd: "ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:=false"
+      forklift_cmd: "ros2 run main_ros forklift_bridge --ros-args -p use_sim_time:=false -p pick_config:=pick_real.json -p base_cmd_topic:=/cmd_vel_in"
       # Odometry: wheels = the Hackerboard encoders (rad/s) with Chris's calibration
       # (navigation/calibration/motion/motion_model.yaml: a radius per wheel, the
       # wheelbase, the noise); laser = rf2o LiDAR scan matching, the backup. Also at
@@ -162,7 +171,7 @@ stale_process_patterns:
   - 'lib/main_ros/differential_drive( |$)'
   - 'lib/robot_state_publisher/robot_state_publisher( |$)'
   - 'lib/rf2o_laser_odometry/rf2o_laser_odometry_node( |$)'
-  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back)( |$)'
+  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_controller)( |$)'
 
 # =============================================================================
 # Steps, started in this order. Each waits for its readiness checks before
@@ -385,8 +394,29 @@ steps:
     timeout_s: 30
     hint: "Isaac: the ROS2_Forklift graph (/forklift/joint_command) and /joint_states with the forklift slide joints."
 
-  # PickBox / SetDownBox server (forklift_cmd per mode above): sim = forklift_bridge
-  # (control_forklift's pick_back), real = the placeholder for now.
+  # Real: the lift. forklift_controller owns the Tang's serial port (it is not a ROS
+  # node: ready once its socket exists); forklift_operate is the ROS side
+  # (forklift/target_height_mm in, current_height_mm, state, the IR readings out).
+  - name: forklift_controller
+    modes: [real]
+    stage: restocking
+    cmd: "ros2 run main_ros forklift_controller --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket}"
+    ready:
+      - path: "{forklift_socket}"
+    timeout_s: 20
+    hint: "The Tang on USB (ls /dev/serial/by-id/: forklift_port), the lift calibration file (forklift_calibration; ros2 run main_ros forklift_calibrate writes it), nobody else on the port."
+
+  - name: forklift_operate
+    modes: [real]
+    stage: restocking
+    cmd: "ros2 run main_ros forklift_operate --calibration {forklift_calibration} --socket {forklift_socket} --ros-args -p use_sim_time:=false"
+    ready:
+      - message: /forklift/current_height_mm
+    timeout_s: 30
+    hint: "forklift_controller must be running (its socket: forklift_socket); the Tang answering on its serial port."
+
+  # PickBox / SetDownBox server (forklift_cmd per mode above): forklift_bridge
+  # (control_forklift's pick_back) on sim_forklift (sim) or forklift_operate (real).
   - name: forklift
     stage: restocking
     cmd: "{forklift_cmd}"
@@ -394,7 +424,7 @@ steps:
       - action: /forklift/pick_box
       - action: /forklift/set_down_box
     timeout_s: 30
-    hint: "Real robot: replace forklift_cmd under modes.real with forklift_bridge once the Tang and a real pick config are set up."
+    hint: "pick_config (config/forklift/pick_sim.json | pick_real.json) must load: the bridge's log says why not."
 
   # ── visualization: Foxglove bridge next to the robot software ────────────
   # The host's Foxglove Studio connects to ws://<robot address>:8765, so the

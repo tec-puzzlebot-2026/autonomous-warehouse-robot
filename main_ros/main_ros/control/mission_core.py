@@ -223,7 +223,7 @@ def describe_checks(checks):
             parts.append({'message': f'data on {v}', 'topic': f'publisher of {v}',
                           'clock': f'{v} advancing', 'action': f'action {v}',
                           'service': f'service {v}', 'node': f'node {v}',
-                          'status': f'{v}'}.get(k, f'{k} {v}'))
+                          'status': f'{v}', 'path': f'file {v}'}.get(k, f'{k} {v}'))
     return ', '.join(parts) or 'nothing'
 
 

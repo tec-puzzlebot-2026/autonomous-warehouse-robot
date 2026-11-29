@@ -120,3 +120,25 @@ def test_covariance_is_published_from_P():
     for _ in range(100):
         o.integrate(0.1, 0.1, 0.01, None)
     assert math.isfinite(o.P.sum())
+
+
+def test_the_real_robot_starts_the_lift_and_the_bridge_with_the_real_pick_config():
+    names = _steps('real')
+    assert names.index('forklift_controller') < names.index('forklift_operate') \
+        < names.index('forklift')
+    assert 'sim_forklift' not in names and 'sim_forklift' in _steps('sim')
+    real = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['modes']['real']
+    cmd = real['placeholders']['forklift_cmd']
+    assert 'forklift_bridge' in cmd and 'pick_real.json' in cmd
+
+
+def test_the_real_pick_config_loads_and_drives_on_its_own_topic():
+    from main_ros.manipulation.control_forklift.pick_geometry import PickConfig
+    real = PickConfig.load(CONFIG / 'forklift' / 'pick_real.json')
+    sim = PickConfig.load(CONFIG / 'forklift' / 'pick_sim.json')
+    assert real.carry_sensor == 'ir_cover'
+    assert real.cmd_vel_topic not in ('/cmd_vel', '/cmd_vel_in')
+    for k in ('fork_reach_m', 'fork_tip_height_at_zero_mm', 'ir1_forward_offset_m',
+              'rear_overhang_m', 'first_level_mm', 'lift_max_height_mm'):
+        assert getattr(real, k) == getattr(sim, k), k       # the same CAD
+    assert 'camera_optical_frame' in real.static_transforms
