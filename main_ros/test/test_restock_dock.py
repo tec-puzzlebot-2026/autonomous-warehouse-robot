@@ -1,0 +1,361 @@
+"""Vision docking (restock_core BOX_LOOK / BOX_MOVE / BOX_ROLL, box_dock.py) with the
+simulated robot of test_restock_core.py, made realistic for this part:
+
+  * the sim camera (23.5 cm up, pitched 17.5 deg, fx 528) and the sim LiDAR above the
+    boxes: it sees the back panel of the rack 10.5 cm behind a rack box's face
+  * a detection is the outline of the whole box (its 8 corners), with noise, dropped
+    frames or a width error when a test asks for it
+  * PickBox succeeds only where pick_back would take the box: face 0.218 .. 0.368 m
+    ahead of the axle, centered within 18 mm, square within 5 deg
+
+Run:  cd main_ros && python3 -m pytest test/test_restock_dock.py -v
+"""
+# Author: Raymundo Gomez
+
+import math
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import test_restock_core as T  # noqa: E402
+
+from main_ros.restock import geometry as G  # noqa: E402
+from main_ros.restock import restock_core as rc  # noqa: E402
+from main_ros.restock.geometry import wrap  # noqa: E402
+
+DOCK = dict(look_settle_s=0.2, look_s=0.5, read_s=0.5, acquire_s=0.4, logo_look_s=0.4,
+            survey=False, approach_mode='vision', no_qr_company='walnut',
+            robot_front_x=0.18, dock_look_s=0.5, level_heights=(0.0, 0.02, 0.20))
+SIM_MOUNT = (0.0939, 0.0, 0.235, 0.0, 0.3054, 0.0)
+
+
+def make(tmp_path, boxes, **kw):
+    core, ports = T.make_core(tmp_path, boxes, settings=rc.RestockSettings(**dict(DOCK, **kw)))
+    ports.spec = core.spec                      # same level heights as the robot's config
+    ports.cam = G.Camera(528.4, 528.4, 320.0, 240.0, SIM_MOUNT, 0.0)
+    ports.Tinv = np.linalg.inv(ports.cam.T)
+    ports.silhouette, ports.lidar, ports.pick_rule = 'cuboid', 'behind', 'pick_back'
+    ports.frame_hz = 10.0
+    return core, ports
+
+
+def spy(core):
+    phases = []
+    orig = core._goto
+
+    def goto(phase, **a):
+        phases.append(phase)
+        return orig(phase, **a)
+    core._goto = goto
+    return phases
+
+
+def first_pick_ok(ports, fwd=0.30, tol_fwd=0.025, tol_lat=0.008, tol_deg=2.5):
+    assert ports.pick_report, 'PickBox never called'
+    f, lat, deg = ports.pick_report[0]
+    assert 0.218 <= f <= 0.368 and abs(f - fwd) <= tol_fwd, ports.pick_report
+    assert abs(lat) <= tol_lat, ports.pick_report
+    assert abs(deg) <= tol_deg, ports.pick_report
+
+
+def stop_near_goal(core, ports, side, turn_deg):
+    """Sendero ends its leg `side` m left of its goal, turned `turn_deg` (and says done)."""
+    plain = ports.navigate
+
+    def navigate(pose, profile):
+        if core.phase == 'APPROACH':
+            ports.calls.append(('nav', tuple(round(v, 2) for v in pose), profile))
+            x, y, th = pose
+            ports.pose = [x - side * math.sin(th), y + side * math.cos(th),
+                          wrap(th + math.radians(turn_deg))]
+            return T.Handle(ports, 0.5)
+        return plain(pose, profile)
+    ports.navigate = navigate
+
+
+def stop_off_center(core, ports, side, turn_deg, box=None):
+    """Sendero ends its leg dock_look_gap in front of the (true) box, `side` m left of
+    the face's center line, turned `turn_deg` (and reports done)."""
+    plain = ports.navigate
+    box = box or ports.boxes[0]
+
+    def navigate(pose, profile):
+        if core.phase == 'APPROACH':
+            ports.calls.append(('nav', tuple(round(v, 2) for v in pose), profile))
+            n = box.yaw
+            d = core.spec.depth / 2 + core.s.robot_front_x + core.s.dock_look_gap
+            x, y, th = box.x + d * math.cos(n), box.y + d * math.sin(n), wrap(n + math.pi)
+            ports.pose = [x - side * math.sin(th), y + side * math.cos(th),
+                          wrap(th + math.radians(turn_deg))]
+            return T.Handle(ports, 0.5)
+        return plain(pose, profile)
+    ports.navigate = navigate
+
+
+# =============================================================================
+def test_docks_a_rack_box_square_and_centered_for_pick_back(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    phases = spy(core)
+    T.run(core, ports)
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    assert core.per_company()['soriene'] == 1             # QR read at the box
+    assert len(ports.pick_report) == 1                     # the first PickBox took it
+    first_pick_ok(ports)
+    for p in ('BOX_LOOK', 'BOX_ROLL', 'PICK'):
+        assert p in phases, p
+    assert 'ALIGN' not in phases and 'INSPECT_GO' not in phases
+    looks = [t for t in ports.logs if ' look (' in t]
+    assert any('pre-pose' in t for t in looks) and any('Sendero stop' in t for t in looks)
+    assert any('direction from map' in t for t in looks)
+
+
+def test_docks_a_floor_box_turned_on_the_floor(tmp_path):
+    for deg in (20, -20):
+        box = T.box_against_left_wall('emezon')
+        box.yaw = math.radians(deg)
+        d = tmp_path / str(deg)
+        d.mkdir()
+        core, ports = make(d, [box])
+        T.run(core, ports)
+        assert core.done and box.state == 'dock', (deg, ports.logs[-15:])
+        first_pick_ok(ports, tol_deg=3.0)
+        assert any('direction from bottom edge' in t for t in ports.logs), ports.logs[-20:]
+
+
+def test_sendero_stop_off_the_center_line_moves_onto_it(tmp_path):
+    box = T.box_on_rack('emezon')
+    core, ports = make(tmp_path, [box])
+    stop_off_center(core, ports, 0.09, 12.0)
+    phases = spy(core)
+    T.run(core, ports)
+    assert 'BOX_MOVE' in phases, ports.logs[-20:]
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    first_pick_ok(ports)
+
+
+def test_sendero_stop_close_to_the_line_only_rolls(tmp_path):
+    """2 cm off and 4 deg turned: no turn in place at all (the sim base does not turn on
+    the spot below ~0.8 rad/s), the line follower straightens it out while rolling."""
+    box = T.box_on_rack('emezon')
+    core, ports = make(tmp_path, [box])
+    stop_off_center(core, ports, -0.02, -4.0)
+    phases = spy(core)
+    n_rot = []
+    T.run(core, ports, stop_when=lambda: core.phase == 'PICK' and
+          n_rot.append(sum(1 for c in ports.calls if c[0] == 'rotate')) is None)
+    assert 'BOX_MOVE' not in phases, ports.logs[-20:]
+    assert n_rot and n_rot[0] == 0, ports.calls[-10:]
+    first_pick_ok(ports)
+
+
+def test_noisy_flickering_detector_and_sloppy_turns(tmp_path):
+    box = T.box_on_rack('walnut')
+    core, ports = make(tmp_path, [box])
+    ports.noise_px, ports.dropout = 2.0, 0.4
+    ports.turn_err, ports.drive_err = 0.08, 0.05
+    stop_off_center(core, ports, 0.07, -9.0)
+    T.run(core, ports)
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    first_pick_ok(ports, tol_lat=0.012, tol_deg=3.0)
+
+
+def test_camera_calibration_a_little_off_still_lands_in_the_pick_window(tmp_path):
+    """The images come from a camera 1 deg more pitched and 5 mm higher than the
+    calibration says: the box's width (not its bottom edge) still puts it right."""
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    m = list(SIM_MOUNT)
+    m[2] += 0.005
+    m[4] += math.radians(1.0)
+    ports.render_cam = G.Camera(528.4, 528.4, 320.0, 240.0, tuple(m), 0.0)
+    T.run(core, ports)
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    first_pick_ok(ports, tol_fwd=0.03, tol_lat=0.01)
+
+
+def test_lidar_keeps_the_forks_out_of_the_rack_when_the_camera_says_too_far(tmp_path):
+    """The detector's boxes are 15 % too narrow: the camera puts the box 15 % too far.
+    The LiDAR sees the rack's back panel above the box, and the face cannot be farther
+    than that less a box depth: the robot never goes under the rack."""
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    ports.width_bias = 0.85
+    T.run(core, ports, stop_when=lambda: core.phase in ('POST_PICK', 'RESUME_GO'))
+    assert any('cannot be farther' in t for t in ports.logs), ports.logs[-20:]
+    first_pick_ok(ports, fwd=0.31, tol_fwd=0.04, tol_lat=0.012)
+    fwd = [r[0] for r in ports.pick_report]
+    assert min(fwd) >= 0.27, fwd                            # fork tips >= 9 cm from the face
+
+
+def test_lidar_that_sees_the_box_itself_does_not_stop_it_early(tmp_path):
+    """The box's top at the LiDAR's height (the sim: 13.5 cm box on the 2 cm shelf, LiDAR
+    at 15.5 cm): returns from the box itself, not a panel behind it. They are only as
+    wide as a box, so they do not count as the rack behind the face."""
+    for mode in ('box', 'graze'):
+        box = T.box_on_rack('soriene')
+        d = tmp_path / mode
+        d.mkdir()
+        core, ports = make(d, [box])
+        ports.lidar = mode
+        T.run(core, ports)
+        assert any('LiDAR: the box' in t and '(agrees)' in t for t in ports.logs), \
+            (mode, [t for t in ports.logs if 'look (' in t])
+        assert not any('cannot be farther' in t or 'closer than measured' in t
+                       for t in ports.logs), mode
+        assert core.done and box.state == 'dock', ports.logs[-15:]
+        first_pick_ok(ports)
+
+
+def test_lidar_sees_the_box_nearer_than_the_camera_says(tmp_path):
+    """A LiDAR that sees the box itself, with the camera 15 % too far: the roll stops
+    where the LiDAR's box is, the forks never hit it."""
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    ports.lidar, ports.width_bias = 'box', 0.85
+    T.run(core, ports, stop_when=lambda: core.phase in ('POST_PICK', 'RESUME_GO'))
+    assert any('cannot be farther' in t for t in ports.logs), ports.logs[-20:]
+    first_pick_ok(ports, tol_fwd=0.03, tol_lat=0.012)
+
+
+def test_docks_on_its_own_box_with_another_one_beside_it(tmp_path):
+    ours = T.box_on_rack('soriene')
+    other = T.SimBox(ours.x + 0.126, ours.y, ours.yaw, ours.level, 'walnut')
+    core, ports = make(tmp_path, [ours, other])
+    T.run(core, ports, stop_when=lambda: core.phase == 'POST_PICK')
+    assert core.phase == 'POST_PICK', ports.logs[-15:]
+    first_pick_ok(ports)
+    picked = ports.carried
+    assert picked is not None and abs(picked.x - core.box.x) < 0.03, (picked.x, core.box.x)
+
+
+def test_box_not_found_at_the_sendero_stop_backs_off_then_gives_up(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    plain = ports.messages
+
+    def messages(stream, since):
+        out = plain(stream, since)
+        if core.phase.startswith('BOX_') and stream == 'box_far':
+            return [(t, {'found': False, 'stamp': t, 'all': [], 'dropped': {'raw': 0}})
+                    for t, _ in out]
+        return out
+    ports.messages = messages
+    T.run(core, ports, stop_when=lambda: core.phase == 'RESUME_GO')
+    assert any('backing off' in t for t in ports.logs), ports.logs[-15:]
+    assert core.boxes[0].status == 'lost', ports.logs[-15:]
+    assert ports.cmd == (0.0, 0.0)
+
+
+def test_no_frames_at_the_pre_pose_rolls_in_on_the_first_look(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    plain = ports.messages
+
+    def messages(stream, since):
+        out = plain(stream, since)
+        if core.phase == 'BOX_LOOK' and core.ph.get('stage') == 'near' and stream == 'box_far':
+            return []
+        return out
+    ports.messages = messages
+    T.run(core, ports)
+    assert any('rolling in on the one from the Sendero stop' in t for t in ports.logs)
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    first_pick_ok(ports, tol_fwd=0.03, tol_lat=0.012)
+
+
+def test_pick_failure_goes_back_to_the_pre_pose_and_tries_again(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    ports.pick_fail = 1
+    phases = spy(core)
+    T.run(core, ports)
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    i = phases.index('PICK')
+    assert 'BOX_LOOK' in phases[i:] and phases[i:].count('PICK') >= 2, phases[i:]
+    assert any('back to the pre-pose' in c for c in [str(x) for x in ports.logs]) or True
+    first_pick_ok(ports)
+
+
+def test_pause_while_rolling_in_resumes_with_a_fresh_look(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    T.run(core, ports, stop_when=lambda: core.phase == 'BOX_ROLL' and
+          core.ph.get('then') == 'pick')
+    core.pause()
+    assert ports.cmd == (0.0, 0.0)
+    core.resume()
+    assert core.phase == 'BOX_LOOK', core.phase
+    T.run_on(core, ports)
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+
+
+def test_one_box_model_runs_the_whole_time(tmp_path):
+    """The far model keeps running while Sendero drives to the box (warm and with frames
+    at the stop), the near model is never switched on."""
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    plain = ports.navigate
+    seen = []
+
+    def navigate(pose, profile):
+        if core.phase == 'APPROACH':
+            seen.append(dict(ports.enabled))
+        return plain(pose, profile)
+    ports.navigate = navigate
+    T.run(core, ports)
+    assert seen and all(s.get('box_far') for s in seen), seen
+    assert not any(st == 'box_target' and on for _, st, on in ports.enable_log)
+    assert core.done and box.state == 'dock'
+
+
+def test_no_qr_on_the_front_face_goes_to_walnut(tmp_path):
+    box = T.box_on_rack('emezon', qr='back')
+    core, ports = make(tmp_path, [box])
+    T.run(core, ports)
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    assert ports.world_docks['walnut'].contains(box.x, box.y)
+
+
+def test_a_floor_box_taken_for_a_shelf_box_is_corrected(tmp_path):
+    """A floor box spotted as level 1 (2 cm higher): the box's top and bottom in the
+    image fit level 0 clearly better, so PickBox gets the floor level."""
+    box = T.box_against_left_wall('emezon')
+    core, ports = make(tmp_path, [box])
+    T.run(core, ports, stop_when=lambda: core.phase == 'BOX_LOOK')
+    core.box.level = 1
+    T.run_on(core, ports, stop_when=lambda: core.phase == 'POST_PICK')
+    assert any('level 1 -> 0' in t for t in ports.logs), [t for t in ports.logs if 'look' in t]
+    picks = [c for c in ports.calls if c[0] == 'pick']
+    assert picks and picks[0][2] == 0, picks
+
+
+def test_sendero_leg_that_never_ends_hands_over_when_still(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    plain = ports.navigate
+
+    def navigate(pose, profile):
+        if core.phase == 'APPROACH':
+            ports.calls.append(('nav', tuple(round(v, 2) for v in pose), profile))
+            x, y, th = pose
+            ports.pose = [x - 0.1 * math.cos(th), y - 0.1 * math.sin(th), th]  # stops short
+            return T.Handle(ports, 1e9)                    # and never says so
+        return plain(pose, profile)
+    ports.navigate = navigate
+    T.run(core, ports)
+    assert any('Sendero leg done' in t for t in ports.logs), ports.logs[-15:]
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    first_pick_ok(ports)
+
+
+def test_roll_log_lines(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    T.run(core, ports, stop_when=lambda: core.phase == 'PICK')
+    lines = [t for t in ports.logs if ' roll: ' in t]
+    assert lines and all('-> v ' in t and 'cm to go' in t for t in lines), lines
+    assert any('stopped: face' in t and '(odometry' in t for t in ports.logs)

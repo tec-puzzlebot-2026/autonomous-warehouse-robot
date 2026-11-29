@@ -83,6 +83,23 @@ class SimPorts:
         self.seeded = 0
         self.relocalized = 0
         self.nav_delay = 1.0
+        # realism knobs for the docking tests (defaults: the old ideal robot)
+        self.silhouette = 'face'     # 'cuboid': a detection is the whole box's outline
+        self.render_cam = None       # the camera the images come from (None: self.cam)
+        self.noise_px = 0.0          # sd of the detector's box edges
+        self.dropout = 0.0           # fraction of frames without the box
+        self.width_bias = 1.0        # detector boxes this much wider (a misjudged range)
+        # 'box': the LiDAR sees box faces; 'behind': it is above the boxes and sees a
+        # rack's back panel behind them; 'graze': also the box's top (at its height)
+        self.lidar = 'box'
+        self.rack_back = 0.105       # m behind a rack box's face
+        self.turn_err = 0.0          # turns come out this fraction too far
+        self.drive_err = 0.0         # drives too
+        self.pick_rule = 'gap'       # 'pick_back': its window and lateral / heading limits
+        self.frame_hz = 0.0          # > 0: box_far frames at this rate (sim time) up to now
+        self.pick_report = []
+        self.rng = np.random.default_rng(0)
+        self.seed = 0
 
     # ── time and log ─────────────────────────────────────────────────────
     def now(self):
@@ -116,15 +133,16 @@ class SimPorts:
         self.calls.append(('drive', round(distance, 3)))
 
         def moved():
-            self.pose[0] += distance * math.cos(self.pose[2])
-            self.pose[1] += distance * math.sin(self.pose[2])
+            d = distance * (1.0 + self.drive_err)
+            self.pose[0] += d * math.cos(self.pose[2])
+            self.pose[1] += d * math.sin(self.pose[2])
         return Handle(self, 0.3, on_done=moved)
 
     def rotate(self, angle):
         self.calls.append(('rotate', round(angle, 3)))
 
         def turned():
-            self.pose[2] = wrap(self.pose[2] + angle)
+            self.pose[2] = wrap(self.pose[2] + angle * (1.0 + self.turn_err))
         return Handle(self, 0.3, on_done=turned)
 
     def send_velocity(self, v, w):
@@ -156,12 +174,41 @@ class SimPorts:
                 return b
         return None
 
+    def _pick_back_check(self):
+        """pick_back's acceptance (pick_sim.json): the face 0.218 .. 0.368 m ahead of the
+        axle, its center within 18 mm of the robot's axis, square within 5 deg."""
+        best = None
+        for b in self.boxes:
+            if b.state not in ('shelf', 'floor'):
+                continue
+            name, (fx, fy), normal = self._face(b)
+            rel = G.relative(tuple(self.pose), (fx, fy, 0.0))
+            yaw_err = wrap(normal - self.pose[2] - math.pi)
+            if rel[0] > 0 and (best is None or rel[0] < best[1][0]):
+                best = (b, (rel[0], rel[1], yaw_err))
+        if best is None:
+            return None, 'no box ahead'
+        b, (fwd, lat, yaw_err) = best
+        self.pick_report.append((round(fwd, 4), round(lat, 4), round(math.degrees(yaw_err), 2)))
+        if not 0.218 <= fwd <= 0.368:
+            return None, f'distancia {fwd:.3f} m fuera de ventana de toma'
+        if abs(lat) > 0.018:
+            return None, f'Caja desalineada {1000 * lat:+.0f} mm'
+        if abs(yaw_err) > math.radians(5.0):
+            return None, f'girada {math.degrees(yaw_err):+.1f} deg'
+        return b, ''
+
     def pick(self, box_id, level, face_pose, distance):
         self.calls.append(('pick', box_id, level, round(distance, 3)))
         if self.pick_fail > 0:
             self.pick_fail -= 1
             return Handle(self, 1.0, False, 'injected failure')
-        b = self._box_ahead()
+        if self.pick_rule == 'pick_back':
+            b, why = self._pick_back_check()
+            if b is None:
+                return Handle(self, 1.0, False, why)
+        else:
+            b = self._box_ahead()
         if b is None:
             return Handle(self, 1.0, False, 'no box in front of the forks')
 
@@ -196,6 +243,9 @@ class SimPorts:
     # ── localization ─────────────────────────────────────────────────────
     def slam_pose(self):
         return tuple(self.pose) if self.localized else None
+
+    def odom_pose(self):
+        return tuple(self.pose)
 
     def slam_localized(self):
         return self.localized
@@ -235,8 +285,34 @@ class SimPorts:
         return max(foot.faces(), key=lambda f: math.cos(wrap(math.atan2(y - f[1][1], x - f[1][0])
                                                                  - f[2])))
 
+    def _cuboid_box(self, b):
+        """Image box [x1, y1, x2, y2] of the whole box (its 8 corners, as a detector
+        outlines it), or None if not in view."""
+        cam = self.render_cam or self.cam
+        Tinv = np.linalg.inv(cam.T)
+        n = (math.cos(b.yaw), math.sin(b.yaw))
+        t = (-n[1], n[0])
+        z0 = self.spec.level_heights[b.level] - cam.base_height
+        us, vs = [], []
+        for a in (-0.5, 0.5):
+            for c in (-0.5, 0.5):
+                wx = b.x + a * self.spec.depth * n[0] + c * self.spec.width * t[0]
+                wy = b.y + a * self.spec.depth * n[1] + c * self.spec.width * t[1]
+                pb = G.relative(tuple(self.pose), (wx, wy, 0.0))
+                for z in (z0, z0 + self.spec.height):
+                    po = Tinv @ np.array([pb[0], pb[1], z, 1.0])
+                    if po[2] <= 0.05:
+                        return None
+                    us.append(cam.cx + cam.fx * po[0] / po[2])
+                    vs.append(cam.cy + cam.fy * po[1] / po[2])
+        if max(us) < 0 or min(us) > 640 or max(vs) < 0 or min(vs) > 480:
+            return None
+        return [max(min(us), 0), max(min(vs), 0), min(max(us), 640), min(max(vs), 480)]
+
     def _project(self, b):
         """Image box [x1, y1, x2, y2] of b's visible face, or None if not in view."""
+        if self.silhouette == 'cuboid':
+            return self._cuboid_box(b)
         name, (fx, fy), normal = self._face(b)
         half = (self.spec.width if name in ('front', 'back') else self.spec.depth) / 2
         tx, ty = -math.sin(normal), math.cos(normal)
@@ -259,8 +335,10 @@ class SimPorts:
         """The near model's outline of b: the hull of the corners of every face the
         camera sees (one face head-on, a V of two faces at a slant), in pixels."""
         import cv2
+        cam = self.render_cam or self.cam
+        Tinv = np.linalg.inv(cam.T)
         foot = G.BoxFootprint(b.x, b.y, b.yaw, self.spec)
-        z0 = self.spec.level_heights[b.level] - self.cam.base_height
+        z0 = self.spec.level_heights[b.level] - cam.base_height
         pts = []
         for name, (fx, fy), normal in foot.faces():
             view = math.atan2(self.pose[1] - fy, self.pose[0] - fx)
@@ -271,11 +349,11 @@ class SimPorts:
             for s_ in (-half, half):
                 for z in (z0, z0 + self.spec.height):
                     pb = G.relative(tuple(self.pose), (fx + s_ * tx, fy + s_ * ty, 0.0))
-                    po = self.Tinv @ np.array([pb[0], pb[1], z, 1.0])
+                    po = Tinv @ np.array([pb[0], pb[1], z, 1.0])
                     if po[2] <= 0.05:
                         return None
-                    pts.append([self.cam.cx + self.cam.fx * po[0] / po[2],
-                                self.cam.cy + self.cam.fy * po[1] / po[2]])
+                    pts.append([cam.cx + cam.fx * po[0] / po[2],
+                                cam.cy + cam.fy * po[1] / po[2]])
         if len(pts) < 4:
             return None
         hull = cv2.convexHull(np.float32(pts)).reshape(-1, 2)
@@ -295,17 +373,19 @@ class SimPorts:
         if abs(wrap(view - normal)) > math.radians(70):
             return None
         tx, ty = -math.sin(normal), math.cos(normal)
-        zc = self.spec.level_heights[b.level] + self.spec.height / 2 - self.cam.base_height
+        cam = self.render_cam or self.cam
+        Tinv = np.linalg.inv(cam.T)
+        zc = self.spec.level_heights[b.level] + self.spec.height / 2 - cam.base_height
         out = []
         for a, h in ((-1, 1), (1, 1), (1, -1), (-1, -1)):
             pw = (fx + 0.001 * math.cos(normal) + a * side / 2 * tx,
                   fy + 0.001 * math.sin(normal) + a * side / 2 * ty)
             pb = G.relative(tuple(self.pose), (pw[0], pw[1], 0.0))
-            po = self.Tinv @ np.array([pb[0], pb[1], zc + h * side / 2, 1.0])
+            po = Tinv @ np.array([pb[0], pb[1], zc + h * side / 2, 1.0])
             if po[2] <= 0.05:
                 return None
-            out.append([self.cam.cx + self.cam.fx * po[0] / po[2],
-                        self.cam.cy + self.cam.fy * po[1] / po[2]])
+            out.append([cam.cx + cam.fx * po[0] / po[2],
+                        cam.cy + cam.fy * po[1] / po[2]])
         if any(not (0 <= u <= 640 and 0 <= v <= 480) for u, v in out):
             return None
         return out
@@ -323,13 +403,54 @@ class SimPorts:
                 out.append((d, b, bb))
         return sorted(out, key=lambda t: t[0])
 
+    def _detector_box(self, bb, rng):
+        """A detector's box: the true one widened by width_bias, plus noise."""
+        x1, y1, x2, y2 = bb
+        if self.width_bias != 1.0:
+            c, h = 0.5 * (x1 + x2), 0.5 * (x2 - x1) * self.width_bias
+            x1, x2 = c - h, c + h
+        if self.noise_px > 0:
+            n = rng.normal(0.0, self.noise_px, 4) * (1.0, 1.5, 1.0, 1.5)
+            x1, y1, x2, y2 = x1 + n[0], y1 + n[1], x2 + n[2], y2 + n[3]
+        return [max(x1, 0.0), max(y1, 0.0), min(x2, 640.0), min(y2, 480.0)]
+
+    def _stamps(self, since):
+        if self.frame_hz > 0:              # a stream: every frame from `since` up to now
+            k0 = math.ceil(max(since, self.t - 4.0) * self.frame_hz - 1e-9)
+            k1 = math.floor(self.t * self.frame_hz + 1e-9)
+            return [round(k / self.frame_hz, 4) for k in range(k0, k1 + 1)]
+        return [since + 0.1 * k for k in range(1, 4)]
+
     def messages(self, stream, since):
         stamps = [since + 0.1 * k for k in range(1, 4)]
+        if stream == 'box_far' and (self.noise_px or self.dropout or self.width_bias != 1.0
+                                    or self.frame_hz > 0):
+            out = []
+            for t in self._stamps(since):
+                rng = np.random.default_rng(int(round(1000 * t)) * 7919 + self.seed)
+                if self.dropout and rng.random() < self.dropout:
+                    out.append((t, {'found': False, 'stamp': t, 'all': [],
+                                    'dropped': {'raw': 0}}))
+                    continue
+                vis = [(d, b, self._detector_box(bb, rng)) for d, b, bb in self._visible(3.5)]
+                d = {'found': bool(vis), 'stamp': t, 'box': vis[0][2] if vis else None,
+                     'all': [bb + [0.9] for _, _, bb in vis], 'frame': [640, 480]}
+                if vis:
+                    poly = self._outline(vis[0][1])
+                    if poly is not None:
+                        d['polygon'] = poly
+                out.append((t, d))
+            return out
         if stream == 'box_far':
             vis = self._visible(3.5)
             alls = [bb + [0.9] for _, _, bb in vis]
-            return [(t, {'found': bool(vis), 'stamp': t, 'box': vis[0][2] if vis else None,
-                         'all': alls}) for t in stamps]
+            out = {'found': bool(vis), 'box': vis[0][2] if vis else None, 'all': alls,
+                   'frame': [640, 480]}
+            if vis and self.silhouette == 'cuboid':
+                poly = self._outline(vis[0][1])
+                if poly is not None:
+                    out['polygon'] = poly
+            return [(t, dict(out, stamp=t)) for t in stamps]
         if stream == 'box_target':
             vis = [v for v in self._visible(0.9)]
             if not vis:
@@ -364,22 +485,56 @@ class SimPorts:
             return [(t, {'detections': []}) for t in stamps]
         return []
 
-    def scan_ahead(self, half_width=0.10, max_range=1.5):
-        """Nearest thing straight ahead on the LiDAR: a box face (for a rack box, the
-        rack's edge in line with it), plus the extra obstacles in self.walls_ahead."""
-        best = None
+    def _lidar_points(self):
+        """Map points the LiDAR hits: box faces ('box') or, above the boxes ('behind'),
+        the back panel of the rack a rack box stands in; plus self.walls_ahead."""
+        pts = list(getattr(self, 'walls_ahead', []))
         for b in self.boxes:
             if b.state not in ('shelf', 'floor'):
                 continue
             name, (fx, fy), normal = self._face(b)
-            rel = G.relative(tuple(self.pose), (fx, fy, 0.0))
-            if 0.0 < rel[0] < max_range and abs(rel[1]) < half_width:
-                best = rel[0] if best is None else min(best, rel[0])
-        for wx, wy in getattr(self, 'walls_ahead', []):
+            if self.lidar != 'box':
+                # the rack stands behind the box's FRONT face, whichever face is seen
+                normal = b.yaw
+                fx = b.x + 0.5 * self.spec.depth * math.cos(normal)
+                fy = b.y + 0.5 * self.spec.depth * math.sin(normal)
+            tx, ty = -math.sin(normal), math.cos(normal)
+            nx, ny = math.cos(normal), math.sin(normal)
+            segs = []
+            if self.lidar == 'box':
+                half = (self.spec.width if name in ('front', 'back') else self.spec.depth) / 2
+                segs.append((fx, fy, half))
+            elif b.level > 0:
+                # above the box: the rack's back panel (0.35 m) and its two front posts;
+                # 'graze': the box's top at the LiDAR's height too (returns all over it)
+                segs.append((fx - self.rack_back * nx, fy - self.rack_back * ny, 0.175))
+                for side in (-0.17, 0.17):
+                    pts.append((fx + side * tx, fy + side * ty))
+                if self.lidar == 'graze':
+                    for k in np.arange(-0.06, 0.0601, 0.01):
+                        dd = 0.10 * ((k * 37.0) % 1.0)
+                        pts.append((fx + k * tx - dd * nx, fy + k * ty - dd * ny))
+            for cx, cy, half in segs:
+                for k in np.arange(-half, half + 1e-9, 0.01):
+                    pts.append((cx + k * tx, cy + k * ty))
+        return pts
+
+    def scan_points(self):
+        """The LiDAR's points in base_link (N x 2)."""
+        pts = [G.relative(tuple(self.pose), (wx, wy, 0.0))[:2] for wx, wy in self._lidar_points()]
+        pts = [p for p in pts if math.hypot(p[0], p[1]) < 3.0]
+        return np.array(pts).reshape(-1, 2)
+
+    def scan_ahead(self, half_width=0.10, max_range=1.5, min_points=1):
+        """Nearest thing straight ahead on the LiDAR (the min_points-th nearest point in a
+        corridor half_width to each side), or None."""
+        xs = []
+        for wx, wy in self._lidar_points():
             rel = G.relative(tuple(self.pose), (wx, wy, 0.0))
             if 0.0 < rel[0] < max_range and abs(rel[1]) < half_width:
-                best = rel[0] if best is None else min(best, rel[0])
-        return best
+                xs.append(rel[0])
+        xs.sort()
+        return xs[min_points - 1] if len(xs) >= min_points else None
 
     def scan_face(self):
         """LiDAR fit of a floor box face right in front of the robot."""
@@ -483,297 +638,11 @@ VISION = dict(look_settle_s=0.2, look_s=0.5, read_s=0.5, acquire_s=0.4, logo_loo
               survey=False, approach_mode='vision', no_qr_company='walnut')
 
 
-def test_vision_approach_servos_squares_reads_and_picks(tmp_path):
-    """Classical CV approach: no Align action at the box (ALIGN is the Sendero path)."""
-    boxes = [box_against_left_wall('emezon'), box_on_rack('soriene')]
-    core, ports = make_core(tmp_path, boxes, settings=rc.RestockSettings(**VISION))
-    phases = []
-    orig = core._goto
-
-    def spy(phase, **a):
-        phases.append(phase)
-        return orig(phase, **a)
-    core._goto = spy
-    run(core, ports)
-    assert core.done and core.outcome.startswith('COMPLETE'), (core.outcome, ports.logs[-15:])
-    assert [b.state for b in boxes] == ['dock', 'dock'], ports.logs[-15:]
-    # the rack box is picked by its front face (QR); the wall box by the face the
-    # robot reached: with no QR there it goes to walnut (no_qr_company)
-    assert core.per_company()['soriene'] == 1
-    assert sum(core.per_company().values()) == 2
-    for p in ('SERVO', 'SQUARE', 'READ_QR', 'CLOSE_IN', 'PICK'):
-        assert p in phases, p
-    assert 'INSPECT' not in phases and 'ALIGN' not in phases
-
-
-def test_vision_approach_squares_up_to_a_skewed_face(tmp_path):
-    for deg in (25, -25):
-        box = box_against_left_wall('emezon')
-        box.yaw = math.radians(deg)                   # box turned on the floor
-        d = tmp_path / str(deg)
-        d.mkdir()
-        core, ports = make_core(d, [box], settings=rc.RestockSettings(**VISION))
-        run(core, ports, stop_when=lambda: core.phase == 'READ_QR')
-        fit = ports.scan_face()
-        assert fit is not None and abs(fit[1]) <= math.radians(3.0), (deg, fit)
-        assert abs(core.ph.get('gap') or 0.0) < 0.3
-        run_on(core, ports)
-        assert core.done and box.state == 'dock', ports.logs[-15:]
-
-
-def test_vision_approach_without_qr_goes_to_walnut(tmp_path):
-    box = box_against_left_wall('emezon', qr='back')  # QR not on the front face
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    run(core, ports)
-    assert core.done and box.state == 'dock', ports.logs[-15:]
-    assert ports.world_docks['walnut'].contains(box.x, box.y)
-
-
-def test_vision_servo_takes_over_when_the_sendero_leg_never_ends(tmp_path):
-    """Sendero gets the robot to the box but never reports the goal done (it hangs in
-    its final turn): the servo takes over instead of waiting for ever."""
-    box = box_against_left_wall('emezon')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(
-        **dict(VISION, servo_start_gap=0.3)))
-    plain = ports.navigate
-
-    def navigate(pose, profile):
-        if core.phase == 'APPROACH':
-            ports.calls.append(('nav', tuple(round(v, 2) for v in pose), profile))
-            ports.pose = list(pose)                    # there, but never "succeeded"
-            return Handle(ports, 1e9)
-        return plain(pose, profile)
-    ports.navigate = navigate
-    run(core, ports, stop_when=lambda: core.phase == 'SERVO')
-    assert core.phase == 'SERVO', ports.logs[-10:]
-    assert any('visual servo takes over' in t for t in ports.logs), ports.logs[-10:]
-    run_on(core, ports)
-    assert core.done and box.state == 'dock', ports.logs[-15:]
-
-
-def box_depth():
-    return G.BoxSpec().depth
-
-
-def test_vision_servo_stops_on_the_lidar_before_a_rack_edge(tmp_path):
-    """Something sticks out in front of the box (a rack edge): the LiDAR corridor ahead
-    stops the servo there, the robot never drives into it."""
-    box = box_on_rack('soriene')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**dict(VISION, lidar_sees_boxes=True)))
-    run(core, ports, stop_when=lambda: core.phase == 'SERVO')
-    x, y, _ = ports.pose
-    a = math.atan2(box.y - y, box.x - x)                     # robot -> box
-    d = math.hypot(box.x - x, box.y - y) - box_depth() / 2 - 0.12   # 12 cm before the face
-    ports.walls_ahead = [(x + d * math.cos(a) - k * math.sin(a), y + d * math.sin(a) +
-                          k * math.cos(a)) for k in (-0.05, 0.0, 0.05)]
-    run_on(core, ports, stop_when=lambda: core.phase == 'SQUARE')
-    assert any('by LiDAR' in t for t in ports.logs), ports.logs[-10:]
-    edge = ports.scan_ahead()
-    assert edge is not None and edge - core.s.robot_front_x > 0.15
-
-
-def test_vision_servo_logs_what_it_sees_and_commands(tmp_path):
-    box = box_against_left_wall('emezon')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    run(core, ports, stop_when=lambda: core.phase == 'SQUARE')
-    lines = [t for t in ports.logs if ' servo: box ' in t]
-    assert lines and all('-> v ' in t for t in lines)
-    v = [float(t.split('-> v ')[1].split()[0]) for t in lines]
-    assert all(x == 0.0 or x >= core.s.servo_min_v - 1e-9 for x in v)   # no creeping
-
-
-def test_vision_servo_keeps_its_box_when_the_near_model_picks_another(tmp_path):
-    """Two boxes in the image: the near model's own pick is the nearer one, the servo
-    takes the one it is after (nearest to where it tracks it), from the 'all' list."""
-    ours = SimBox(1.0, 2.0, math.pi, 0, 'emezon', 'front')
-    other = SimBox(0.85, 1.72, math.pi, 0, 'walnut', 'front')
-    core, ports = make_core(tmp_path, [ours, other], settings=rc.RestockSettings(**VISION))
-    ports.pose = [0.35, 1.9, 0.0]
-    cam = ports.camera()
-    vis = ports._visible(0.9)
-    assert len(vis) == 2 and vis[0][1] is other          # the model would pick "other"
-    core.box = rc.Box('box_01', ours.x, ours.y, 0)
-    core.ph = {}
-    src, t, d = core._pick_detection(ports.t - 0.6, cam, tuple(ports.pose))
-    sg = G.locate_box(cam, tuple(ports.pose), d['box'], core.spec)
-    assert math.hypot(sg.x - ours.x, sg.y - ours.y) < 0.1, (sg.x, sg.y)
-    core.box = rc.Box('box_02', 3.0, 0.5, 0)               # nothing of ours in view
-    assert core._pick_detection(ports.t - 0.6, cam, tuple(ports.pose)) is None
-
-
-def test_vision_servo_moves_in_front_of_the_qr_face(tmp_path):
-    """Approached at a slant: the QR code's corners show where the front face looks, the
-    robot moves in front of it and picks the box square to that face."""
-    box = box_on_rack('soriene')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    run(core, ports, stop_when=lambda: core.phase == 'READ_QR')
-    assert any('moving in front of it' in t for t in ports.logs), ports.logs[-12:]
-    assert abs(wrap(ports.pose[2] - (box.yaw + math.pi))) < math.radians(4)
-    run_on(core, ports)
-    assert core.done and box.state == 'dock' and core.per_company()['soriene'] == 1
-
-
-def test_vision_servo_finishes_on_the_lidar_when_the_camera_loses_the_box(tmp_path):
-    """Close to the box the detectors see nothing any more (box cut by the image, hidden
-    by the rack): the LiDAR still sees it straight ahead, the servo ends on it."""
-    box = box_against_left_wall('emezon', qr='right')        # no QR on the near side
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**dict(VISION, lidar_sees_boxes=True)))
-    plain = ports.messages
-
-    def messages(stream, since):
-        out = plain(stream, since)
-        near = math.hypot(box.x - ports.pose[0], box.y - ports.pose[1]) < 0.62
-        if near and core.phase == 'SERVO' and stream in ('box_target', 'box_far'):
-            return [(t, {'found': False, 'stamp': t}) for t, _ in out]
-        return out
-    ports.messages = messages
-    run(core, ports, stop_when=lambda: core.phase in ('SQUARE', 'RESUME_GO'))
-    assert core.phase == 'SQUARE', ports.logs[-12:]
-    assert any('by LiDAR, the camera lost it' in t for t in ports.logs), ports.logs[-12:]
-    assert any('LiDAR only' in t for t in ports.logs)
-
-
-def test_shelf_box_with_the_real_camera_and_a_sendero_leg_that_stops_short(tmp_path):
-    """The sim camera (pitched 17.5 deg, 23.5 cm up): a shelf box's bottom edge is almost
-    at camera height, so it gives no distance. Sendero stops 12 cm short and hangs; the
-    servo still takes over, finds the QR face and the box is delivered."""
-    box = box_on_rack('soriene')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    ports.cam = G.Camera(528.4, 528.4, 320.0, 240.0, (0.0939, 0.0, 0.235, 0.0, 0.3054, 0.0))
-    ports.Tinv = np.linalg.inv(ports.cam.T)
-    plain = ports.navigate
-
-    def navigate(pose, profile):
-        if core.phase == 'APPROACH':
-            x, y, th = pose
-            ports.pose = [x - 0.12 * math.cos(th), y - 0.12 * math.sin(th), th]
-            return Handle(ports, 1e9)
-        return plain(pose, profile)
-    ports.navigate = navigate
-    run(core, ports)
-    assert any('visual servo takes over' in t for t in ports.logs), ports.logs[-12:]
-    assert core.done and box.state == 'dock', ports.logs[-12:]
-
-
-def test_no_box_detector_runs_while_sendero_drives_to_the_chosen_box(tmp_path):
-    box = box_against_left_wall('emezon')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(
-        **dict(VISION, servo_start_gap=0.3)))
-    plain = ports.navigate
-    seen = []
-
-    def navigate(pose, profile):
-        if core.phase == 'APPROACH':
-            seen.append({k: ports.enabled.get(k) for k in ('box_far', 'box_target', 'qr')})
-        return plain(pose, profile)
-    ports.navigate = navigate
-    run(core, ports)
-    assert seen, 'no Sendero leg to the box in this test'
-    assert all(not any(v.values()) for v in seen), seen
-    assert core.done and box.state == 'dock', ports.logs[-12:]
-
-
-def test_after_moving_in_front_of_the_qr_face_the_lidar_brings_it_in_blind(tmp_path):
-    """The detectors miss the box at mid range (seen in the sim): after the move in front
-    of the QR face the robot still goes straight in on the LiDAR and picks the box."""
-    box = box_on_rack('soriene')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    plain = ports.messages
-
-    def messages(stream, since):
-        out = plain(stream, since)
-        moved = any('moving in front of it' in t for t in ports.logs)
-        if moved and core.phase == 'SERVO' and stream in ('box_target', 'box_far'):
-            return [(t, {'found': False, 'stamp': t}) for t, _ in out]
-        return out
-    ports.messages = messages
-    run(core, ports)
-    assert any('moving in front of it' in t for t in ports.logs), ports.logs[-12:]
-    assert any('the camera lost it' in t for t in ports.logs), ports.logs[-12:]
-    assert core.done and box.state == 'dock', ports.logs[-12:]
-
-
-def test_a_box_dropped_by_the_colour_gate_still_counts_where_we_track_it(tmp_path):
-    box = box_against_left_wall('emezon')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    ports.pose = [box.x + 0.7, box.y, math.pi]
-    bb = ports._project(box)
-    core.box = rc.Box('box_01', box.x, box.y, 0)
-    core.ph = {}
-    weak = {'found': False, 'all': [], 'weak': [list(bb) + [0.8, 0.0]], 'frame': [640, 480]}
-    ports.messages = lambda stream, since: ([(ports.t, weak)] if stream == 'box_target'
-                                            else [])
-    src, t, d = core._pick_detection(ports.t - 0.6, ports.camera(), tuple(ports.pose))
-    assert src == 'near-weak'
-    core.box = rc.Box('box_01', box.x, box.y + 0.5, 0)      # tracked elsewhere: not ours
-    assert core._pick_detection(ports.t - 0.6, ports.camera(), tuple(ports.pose)) is None
-
-
-def test_the_lidar_guards_the_body_when_it_cannot_see_the_box(tmp_path):
-    """LiDAR above the boxes (lidar_sees_boxes false): something at LiDAR height sticks
-    out 25 cm in front of the box face (a shelf edge): the servo stops on the guard
-    before the robot reaches it, whatever the camera says."""
-    box = box_against_left_wall('emezon')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    run(core, ports, stop_when=lambda: core.phase == 'SERVO')
-    x, y, _ = ports.pose
-    a = math.atan2(box.y - y, box.x - x)
-    d = math.hypot(box.x - x, box.y - y) - box_depth() / 2 - 0.25
-    ports.walls_ahead = [(x + d * math.cos(a) - k * math.sin(a), y + d * math.sin(a) +
-                          k * math.cos(a)) for k in (-0.08, -0.04, 0.0, 0.04, 0.08)]
-    closest = []
-    run_on(core, ports, stop_when=lambda: closest.append(ports.scan_ahead()) or
-           core.phase != 'SERVO')
-    assert any('LiDAR guard' in t for t in ports.logs), ports.logs[-10:]
-    gaps = [g - core.s.robot_front_x for g in closest if g is not None]
-    assert min(gaps) > 0.08, min(gaps)                   # never closer than that
-
-
-def test_squares_up_on_a_box_the_colour_gate_drops(tmp_path):
-    """Shade on the box: the near model's box fails the carton-colour gate, so it only
-    comes as weak_target (with its outline). The robot still squares up to the face
-    from that outline and delivers the box."""
-    box = box_against_left_wall('emezon')
-    box.yaw = math.radians(20)
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    plain = ports.messages
-
-    def messages(stream, since):
-        out = plain(stream, since)
-        if stream != 'box_target':
-            return out
-        res = []
-        for t, d in out:
-            if d.get('found'):
-                wt = {k: v for k, v in d.items() if k not in ('found', 'all')}
-                d = {'found': False, 'stamp': t, 'all': [], 'weak_target': wt,
-                     'frame': [640, 480]}
-            res.append((t, d))
-        return res
-    ports.messages = messages
-    run(core, ports, stop_when=lambda: core.phase == 'READ_QR')
-    assert any('square in front of' in t for t in ports.logs), ports.logs[-12:]
-    name, (fx, fy), n = ports._face(box)
-    assert abs(wrap(ports.pose[2] - (n + math.pi))) < math.radians(4)
-    run_on(core, ports)
-    assert core.done and box.state == 'dock', ports.logs[-12:]
-
-
 def test_rack_face_from_the_map_snaps_to_the_map_axes(tmp_path):
     core, ports = make_core(tmp_path, [], settings=rc.RestockSettings(**VISION))
     assert core._snap_yaw(math.radians(-77)) == pytest.approx(-math.pi / 2)
     assert abs(wrap(core._snap_yaw(math.radians(170)) - math.pi)) < 1e-9
     assert core._snap_yaw(math.radians(45)) == pytest.approx(math.radians(45))  # no axis
-
-
-def test_vision_approach_ends_lost_when_the_box_leaves_the_image(tmp_path):
-    box = box_against_left_wall('emezon')
-    core, ports = make_core(tmp_path, [box], settings=rc.RestockSettings(**VISION))
-    run(core, ports, stop_when=lambda: core.phase == 'SERVO')
-    box.state = 'carried'                             # gone from the image and the scan
-    run_on(core, ports, stop_when=lambda: core.phase != 'SERVO', max_s=ports.t + 30)
-    assert any('left the image' in t for t in ports.logs), ports.logs[-10:]
-    assert ports.cmd == (0.0, 0.0)                    # stopped, not driving blind
 
 
 def test_viewpoints_use_the_quick_profile_and_boxes_the_precise_one(tmp_path):

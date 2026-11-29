@@ -198,6 +198,17 @@ class RestockPorts:
         self.center_gain = float(mc.get('center_gain', 1.5))
         self.pose_max_age = float(pc.get('pose_max_age_s', 1.0))
         self.laser_mount = tuple(float(v) for v in pc.get('laser_mount', [0.0, 0.0, 0.0]))
+        # The real mount comes from TF (base_link -> the scan's frame, the URDF's
+        # laser_joint: the RPLidar on the robot is turned 180 deg); laser_mount is only
+        # the fallback while TF has none.
+        self._laser_from_tf = False
+        self._tf_buffer = None
+        try:
+            import tf2_ros
+            self._tf_buffer = tf2_ros.Buffer()
+            self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, node)
+        except Exception as exc:                  # noqa: BLE001
+            self.log(f'restock: no TF listener ({exc}); LiDAR mount from restock.yaml')
         mount = tuple(float(v) for v in pc.get('camera_mount', [0.10005, 0.0, 0.178, 0.0,
                                                                 0.26, -0.0124]))
         base_h = float(pc.get('base_link_height', 0.047))
@@ -307,9 +318,26 @@ class RestockPorts:
     def _on_odom(self, msg):
         p = msg.pose.pose
         self.odom = (p.position.x, p.position.y, yaw_of(p.orientation))
+        self.odom_t = self.clock()
 
     def _on_scan(self, msg):
         self.scan = msg
+        self.scan_t = self.clock()
+        if not self._laser_from_tf and self._tf_buffer is not None and msg.header.frame_id:
+            self._mount_from_tf(msg.header.frame_id)
+
+    def _mount_from_tf(self, frame):
+        """laser_mount (x, y, yaw) from TF base_link -> frame, once it is there."""
+        try:
+            from rclpy.time import Time
+            tf = self._tf_buffer.lookup_transform('base_link', frame, Time())
+        except Exception:                          # noqa: BLE001 (not published yet)
+            return
+        t, q = tf.transform.translation, tf.transform.rotation
+        self.laser_mount = (float(t.x), float(t.y), yaw_of(q))
+        self._laser_from_tf = True
+        self.log(f'restock: LiDAR mount from TF base_link -> {frame}: x {t.x:.3f} '
+                 f'y {t.y:.3f} yaw {math.degrees(self.laser_mount[2]):.0f} deg')
 
     def _on_info(self, msg):
         if self.cam is None:
@@ -583,6 +611,12 @@ class RestockPorts:
     def slam_pose(self):
         return self._fresh(self.slam)
 
+    def odom_pose(self):
+        """Wheel odometry (x, y, yaw) in its own frame: smooth, for the docking moves."""
+        if self.odom is None or self.clock() - getattr(self, 'odom_t', -1e9) > self.pose_max_age:
+            return None
+        return self.odom
+
     def slam_localized(self):
         st = self._slam_status() or {}
         flag = str(st.get('localized', '1')).strip().lower() in ('1', 'true', 'yes')
@@ -624,15 +658,25 @@ class RestockPorts:
         y = self.laser_mount[1] + r[ok] * np.sin(a[ok])
         return np.column_stack([x, y])
 
-    def scan_ahead(self, half_width=0.10, max_range=1.5):
+    def scan_points(self, max_age=0.5):
+        """The latest LiDAR scan as (N, 2) points in base_link, or None (no scan, or one
+        older than max_age s): the docking checks the face line against it."""
+        if self.scan is None or self.clock() - getattr(self, 'scan_t', -1e9) > max_age:
+            return None
+        return self._scan_points()
+
+    def scan_ahead(self, half_width=0.10, max_range=1.5, min_points=1):
         """Distance [m, from base_link] to the nearest LiDAR point straight ahead, in a
-        corridor as wide as the robot, or None."""
+        corridor `half_width` to each side, or None. min_points: the min_points-th
+        nearest point (a lone noisy return does not count)."""
         pts = self._scan_points()
         if pts is None:
             return None
         ahead = pts[(pts[:, 0] > 0.0) & (np.abs(pts[:, 1]) < half_width) &
                     (pts[:, 0] < max_range)]
-        return float(ahead[:, 0].min()) if len(ahead) else None
+        if len(ahead) < max(int(min_points), 1):
+            return None
+        return float(np.sort(ahead[:, 0])[max(int(min_points), 1) - 1])
 
     def scan_face(self):
         pts = self._scan_points()

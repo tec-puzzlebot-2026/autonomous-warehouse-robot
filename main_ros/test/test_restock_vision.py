@@ -116,3 +116,22 @@ def test_small_qr_codes_decode_with_the_enlarged_retry():
     img[200:255, 300:355] = cv2.resize(q, (55, 55), interpolation=cv2.INTER_AREA)
     bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     assert [c['raw'] for c in decode_qr(bgr, make_detectors())] == ['EMEZON-03']
+
+
+def test_a_code_without_its_white_border_on_a_coloured_carton():
+    """The QR printed without its quiet zone, straight on a blue carton: in gray the
+    carton is as dark as the modules; in the brightest colour channel it is light and
+    becomes the quiet zone."""
+    import cv2
+    from main_ros.vision.qr.decode import decode_qr, make_detectors
+    q = cv2.QRCodeEncoder.create().encode('EMEZON-03')
+    ys, xs = np.nonzero(q < 128)
+    core = q[ys.min():ys.max() + 1, xs.min():xs.max() + 1]          # no white border
+    img = np.zeros((480, 640, 3), np.uint8)
+    img[:] = (180, 90, 30)                                           # blue carton (BGR)
+    c = cv2.resize(core, (100, 100), interpolation=cv2.INTER_AREA)
+    img[180:280, 280:380] = np.where(c[..., None] > 128, 255, 15).astype(np.uint8).repeat(3, 2)
+    img = cv2.GaussianBlur(img, (3, 3), 0.8)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    assert not any(cv2.QRCodeDetector().detectAndDecode(gray)[0] for _ in [0])
+    assert [c['raw'] for c in decode_qr(img, make_detectors())] == ['EMEZON-03']

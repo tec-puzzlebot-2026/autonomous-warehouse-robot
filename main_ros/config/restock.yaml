@@ -50,65 +50,67 @@ restock:
   # Gaps are measured from the robot's FRONT to the box face.
   robot_front_x: 0.18        # m, base_link (wheel axle) -> fork tips (pick_sim.json fork_reach_m)
   # ── how the robot gets to a box ──────────────────────────────────────────
-  # vision: classical CV. The near box detector gives the bearing and (box is 12 cm
-  # tall) the distance; the robot turns to the box and drives until servo_stop_gap,
-  # then squares up to the face with a RANSAC line on the LiDAR, reads the QR on the
-  # front face and hands off to the pick code. sendero: the old Sendero + Align path.
+  # vision: Sendero drives to dock_look_gap in front of the box, then the camera docks
+  # (restock/box_dock.py), measuring only while the robot stands still:
+  #   BOX_LOOK  ~1 s of frames: the face's center and direction (median). The distance
+  #             comes from the box's WIDTH in the image (its sides are the detector's
+  #             most exact edges, as for pick_back), the direction from the rack's axis
+  #             on the map, or a floor box's bottom edge (the QR code tells which face)
+  #   BOX_MOVE  turn - drive - turn onto the face's center line, square, at dock_pre_gap
+  #             (BOX_ROLL instead when already within dock_roll_m / dock_roll_deg)
+  #   BOX_LOOK  again from there: the box is big in the image, the QR code is read
+  #   BOX_ROLL  along the line by odometry to dock_handoff_gap (the line follower
+  #             corrects small errors while rolling: no turn on the spot), then PickBox
+  # sendero: the old Sendero goals + Align action.
   approach_mode: vision
-  servo_start_gap: 0.55      # m, Sendero only drives boxes farther than this (+0.4 m)
-  servo_stop_gap: 0.20       # m, fork tips -> face where the servo stops
-  servo_max_v: 0.15          # m/s
-  servo_gain_v: 1.0          # 1/s, speed = gain x distance left (slows near the stop)
-  servo_max_w: 0.5           # rad/s
-  servo_k_bearing: 1.5       # rad/s per rad of bearing
-  servo_lost_s: 3.0          # s without the box in the image: lost
-  servo_min_v: 0.04          # m/s, slower does not move the base
-  servo_min_w: 0.20          # rad/s, the same for turning
-  servo_guard_half_width: 0.10  # m, LiDAR corridor ahead: anything in it at
-                             # servo_stop_gap stops the servo (a rack edge too)
-  servo_log_s: 1.0           # s between "servo:" lines in manager.txt
-  rack_square_max_deg: 15.0  # rack box: turn by the map's edge only if within this
-  bottom_min_deg: 12.0       # the bottom edge gives the distance only when the camera
-                             # looks down on it this steeply (not for a shelf box)
-  servo_match_m: 0.40        # m, with several boxes in the image: ours is the one this
-                             # close to where we track it (not the biggest one)
-  # The front face is the one with the QR code (found by the QR reader even when it
-  # cannot read it at a slant; the code's 4 corners give the face's direction). At
-  # servo_front_gap the robot checks it is in front of that face, else it moves there
-  # (turn - drive - turn), then servos straight in. No code seen in front_look_s:
-  # the face in front of the robot is taken.
-  servo_front_gap: 0.45      # m, fork tips -> face
-  front_tol_deg: 4.0
-  front_tol_m: 0.015
-  front_max_moves: 3
-  front_look_s: 3.0          # s
-  servo_backoff_m: 0.20      # m, box lost from the image: back off this far and look
-  servo_backoff_tries: 1     # again (the detectors see boxes best from a bit farther)
-  servo_match_weak_m: 0.15   # m, a detection the colour gate dropped still counts for
-                             # the tracked box if it is this close to it
-  # The LiDAR is 20 cm up, the boxes 12 cm tall: it does not see them. false: the
-  # box face (distance, angle) comes from the camera (RANSAC on the bottom edge of
-  # the box's outline); the LiDAR only guards the body: anything servo_guard_stop
-  # ahead of the fork tips stops the servo.
-  lidar_sees_boxes: false
-  servo_guard_stop: 0.12     # m
-  servo_blind_tol: 0.10      # m, close up with no detection: drive on the LiDAR if it
-                             # sees something this close to where the box should be
+  # Gaps, fork tips -> box face. pick_back takes the box with the axle 0.218 .. 0.368 m
+  # from the face, i.e. the fork tips 0.04 .. 0.19 m away: 0.12 is the middle.
+  dock_look_gap: 0.55        # m, Sendero stops here (out of the box's costmap)
+  dock_pre_gap: 0.30         # m, pre-pose: the whole box in view, QR read
+  dock_handoff_gap: 0.12     # m, PickBox starts here (axle 0.30 m from the face)
+  dock_stream: box_far       # the ONE box detector used (box_target = the near model)
+  dock_look_s: 1.0           # s of frames per look (sim time), after look_settle_s
+  dock_look_max_s: 3.0       # a look with too few frames goes on this long
+  dock_min_frames: 3
+  dock_near_spread_m: 0.012  # a pre-pose look scattered more than this looks longer
+  dock_map_agree_deg: 4.0    # rack box: the rack's axis, unless the box's outline says
+                             # otherwise by more (a floor box next to a rack or wall)
+  dock_mask_spread_deg: 4.0  # outlines that disagree more than this are not used
+  dock_match_m: 0.30         # m, a detection is our box this close to where we track it
+  dock_match_near_m: 0.10    # ... once a look has measured it
+  dock_match_far_m: 0.60     # first look: the nearest box this close, if it is the only one
+  dock_track_m: 0.40         # m, while Sendero drives: frames refine where the box is
+  dock_roll_m: 0.04          # m / deg: after the first look this close to the line, roll
+  dock_roll_deg: 12.0        # along it; farther: turn - drive - turn onto it
+  dock_in_m: 0.03            # m / deg: at the pre-pose this close, roll in; else move again
+  dock_in_deg: 8.0
+  dock_roll_min_m: 0.15      # m, rolling in corrects only over at least this much way
+  dock_max_moves: 3          # turn - drive - turn moves onto the line, at most
+  dock_speed: 0.08           # m/s rolling along the line
+  dock_min_speed: 0.04       # m/s (the ports raise it to drive_min_speed)
+  dock_finish_m: 0.03        # m, the line follower ends its sideways correction this far
+                             # before the stop, then only squares up
+  dock_max_w: 0.6            # rad/s
+  dock_backoff_m: 0.20       # m, box not found at the Sendero stop: back off, look again
+  dock_timeout_s: 120.0
+  dock_goal_m: 0.06          # the Sendero leg ends at its goal (this close) or when
+  dock_still_s: 4.0          # Sendero has left the robot still this long (s)
+  # LiDAR along the face's center line. It is at or above the boxes' tops (sim 15.5 cm;
+  # a 13.5 cm box on the 2 cm shelf reaches it), so it sees the rack's back panel or a
+  # wall BEHIND the box (>= dock_lidar_behind behind the face) or the box itself (told
+  # apart by width: a panel is wider than a box). The face is never farther than a
+  # panel less dock_lidar_behind, nor than the box the LiDAR sees: the robot never rolls
+  # closer than the hand-off, whatever the camera says ("cannot be farther" in the log).
+  dock_lidar_half_width: 0.05
+  dock_lidar_behind: 0.09
+  dock_lidar_face_tol: 0.03
+  lidar_sees_boxes: false    # true: the Sendero path squares on the LiDAR
+  # false: the dock detector keeps running while Sendero drives to the box (warm, frames
+  # ready at the stop; they refine where the box is, nothing else); true: off on the way
+  approach_vision_off: false
   snap_face_deg: 25.0        # a rack face from the map within this of a map axis is
                              # that axis: Sendero stops on the face's center line
-  approach_vision_off: true  # no box detector while Sendero drives to the chosen box
-                             # (no other box on the way distracts it); the servo starts
-  servo_handoff_goal_m: 0.06 # at the goal (this close), when Sendero ends or stalls
-  servo_handoff_margin: 0.25 # m, the servo takes over from Sendero once the camera has
-                             # the box within servo_start_gap + this
-  servo_handoff_still_s: 4.0 # s, or once Sendero has left the robot standing this long
-                             # with the box in view (it does not wait for Sendero to end)
-  servo_timeout_s: 90.0
-  square_tol_deg: 3.0        # parallel to the face within this
-  square_tries: 3
-  realign_deg: 8.0           # face off by more: turn-drive-turn to in front of its center
-  center_tol: 0.012          # m, then side-steps (turn 90 deg, drive, turn back) until
-  center_tries: 2            # the face center is this close to the robot's axis
+  servo_log_s: 1.0           # s between "roll:" lines in manager.txt
   rack_face_deg: 35.0        # rack box: picked by the face toward the free floor
   approach_gap: 0.45         # m, where the robot drives to in front of a box (fork tips ->
                              # face): out of the box's inflated costmap, so Sendero does
@@ -127,7 +129,8 @@ restock:
 
   box_width: 0.12            # m (the face the forklift picks and the QR faces)
   box_depth: 0.10
-  box_height: 0.12           # the box's height in pixels gives its distance
+  box_height: 0.135          # m, with its 2 cm runners (cargo.usdc: 0.12 x 0.10 x 0.135);
+                             # MEASURE the real box
   level_heights: [0.0, 0.02, 0.20]   # floor, rack shelf 1, rack shelf 2 (the forklift
                                      # bench's rack; pick_back picks floor and shelf 1)
 
@@ -217,7 +220,8 @@ localization:
 
 ports:
   pose_max_age_s: 1.0
-  laser_mount: [0.0, 0.0, 0.0]      # LiDAR in base_link (x, y, yaw), as laser_joint in the URDF
+  laser_mount: [0.0, 0.0, 0.0]      # LiDAR in base_link (x, y, yaw): only until TF gives it
+                                    # (base_link -> laser_frame, the URDF's laser_joint)
   base_link_height: 0.047
   # camera_mount comes from config/aruco_localization.yaml (the EKF's calibration)
   motion:                           # our own straight drives and turns (odometry)

@@ -67,23 +67,31 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
     global _CLAHE
     detectors = detector if isinstance(detector, (list, tuple)) else [detector]
     gray0 = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    # A code printed without its white border straight on the carton: in gray the
+    # carton is mid-gray and the code has no quiet zone; in the brightest of the three
+    # colour channels the cream / kraft / gold carton is almost white and the black
+    # modules stay black, so the carton itself is the quiet zone.
+    images = [gray0] + ([np.ascontiguousarray(frame.max(axis=2))] if frame.ndim == 3 else [])
     found = []
     # Each detector, at the given scale, then contrast-equalized, then enlarged (a
     # small code's modules are only 2-3 px wide: twice the size decodes much better).
     scales = [upscale] + ([upscale * retry_upscale] if retry_upscale > 1.0 else [])
-    for scale in scales:
-        gray = gray0 if scale == 1.0 else cv2.resize(
-            gray0, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        for det in detectors:
-            found = _decode(gray, det)
-            if not found and contrast_retry:
-                if _CLAHE is None:
-                    _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-                found = _decode(_CLAHE.apply(gray), det)
+    for img0 in images:
+        for scale in scales:
+            gray = img0 if scale == 1.0 else cv2.resize(
+                img0, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            for det in detectors:
+                found = _decode(gray, det)
+                if not found and contrast_retry:
+                    if _CLAHE is None:
+                        _CLAHE = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+                    found = _decode(_CLAHE.apply(gray), det)
+                if found:
+                    break
             if found:
+                upscale = scale
                 break
         if found:
-            upscale = scale
             break
     out = []
     for raw, pts in found:
