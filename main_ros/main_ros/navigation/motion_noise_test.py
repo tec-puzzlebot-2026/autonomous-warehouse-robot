@@ -5,7 +5,15 @@ Speed sweep(encoder noise vs. commanded speed):
     ros2 run main_ros motion_noise_test sweep --only turn       # only in-place rotations
 Validation against a tape measure (consistency of Q and calibration of r and L):
     ros2 run main_ros motion_noise_test straight --distance 1.0 --speed 0.15
-    ros2 run main_ros motion_noise_test turn --angle 360 --speed 1.0
+    ros2 run main_ros motion_noise_test straight --distance 1.0 --speed -0.15     # backwards
+    ros2 run main_ros motion_noise_test turn --angle 360 --speed 1.0              # CCW
+    ros2 run main_ros motion_noise_test turn --angle 90 --speed -1.0              # CW
+    ros2 run main_ros motion_noise_test square --side 1.0 --dir ccw
+Motion profile (default off = old step command): --accel 0.3 --crawl 0.06 for straights,
+--ang-accel 2.0 --ang-crawl 0.6 for turns. Each run starts from --crawl, ramps up at
+--accel, and ramps down to --crawl before the target, so it never commands a wheel speed
+below the stiction threshold and does not stop abruptly.
+--out DIR keeps a calibration campaign (runs.csv + runs/) separate from older data.
 
 Publishes to /cmd_vel (geometry_msgs/Twist) and records /cmd_vel and the encoder data
 (/VelocityEncR, /VelocityEncL; std_msgs/Float32 in rad/s) to a CSV file located in
@@ -30,8 +38,53 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from std_msgs.msg import Float32
 
-from main_ros.navigation.motion_model import MotionModel, wrap
-from main_ros.navigation.motion_config import RUNS_COLUMNS, load_config, motion_dir
+from main_ros.navigation.motion_model import wrap
+from main_ros.navigation.motion_config import (RUNS_COLUMNS, expand, load_config,
+                                               load_motion_model, motion_dir)
+
+
+class OdomIntegrator:
+    """Dead reckoning updated on every encoder message (same rule as dead_reckon:
+    the interval uses the speed measured at its start; gaps <= 0 or > 0.5 s are skipped)."""
+
+    def __init__(self, model):
+        self.model = model
+        self.s = [0.0, 0.0, 0.0]
+        self.dist = 0.0         # signed, integrated
+        self.turn = 0.0         # signed, unwrapped [rad]
+        self.t = None
+        self.w = None
+
+    def update(self, t, wR, wL):
+        if self.t is not None and self.w is not None:
+            dt = t - self.t
+            if 0.0 < dt <= 0.5:
+                v, w = self.model.wheels_to_twist(*self.w)
+                self.s[0] += dt * v * math.cos(self.s[2])
+                self.s[1] += dt * v * math.sin(self.s[2])
+                self.s[2] = wrap(self.s[2] + dt * w)
+                self.dist += dt * v
+                self.turn += dt * w
+        self.t = t
+        self.w = (wR, wL)
+
+    def snapshot(self):
+        return list(self.s), {'dist': self.dist, 'turn': self.turn}
+
+
+def profile_speed(cruise, accel, crawl, elapsed, remaining):
+    """Speed magnitude for a trapezoidal profile, or None when the target is reached.
+
+    accel <= 0 reproduces the old behaviour (constant speed, then stop)."""
+    if remaining <= 0.0:
+        return None
+    cruise = abs(cruise)
+    if accel <= 0.0:
+        return cruise
+    crawl = min(abs(crawl), cruise)
+    up = crawl + accel * elapsed
+    down = math.sqrt(2.0 * accel * remaining)
+    return max(min(cruise, up, down), crawl)
 
 class Runner(Node):
     def __init__(self, robot_cfg):
@@ -46,6 +99,7 @@ class Runner(Node):
         self.rows = []
         self.last_R = self.last_L = None
         self.n_R = self.n_L = 0
+        self.integ = None       # OdomIntegrator, fed from on_R
 
     def now(self):
         return self.get_clock().now().nanoseconds * 1e-9
@@ -53,12 +107,20 @@ class Runner(Node):
     def on_R(self, msg):
         self.last_R = self.sign_R * float(msg.data)
         self.n_R += 1
-        self.rows.append((self.now(), 'encR', self.last_R, ''))
+        t = self.now()
+        self.rows.append((t, 'encR', self.last_R, ''))
+        if self.integ is not None and self.last_L is not None:
+            self.integ.update(t, self.last_R, self.last_L)
 
     def on_L(self, msg):
         self.last_L = self.sign_L * float(msg.data)
         self.n_L += 1
-        self.rows.append((self.now(), 'encL', self.last_L, ''))
+        t = self.now()
+        self.rows.append((t, 'encL', self.last_L, ''))
+        # Integrate on both topics so a stale value of the other wheel is never used for a
+        # whole encoder period (that alone fakes ~0.5 deg of heading per acceleration).
+        if self.integ is not None and self.last_R is not None:
+            self.integ.update(t, self.last_R, self.last_L)
 
     def send(self, v, w):
         msg = Twist()
@@ -175,39 +237,74 @@ def run_sweep(node, test, only, confirm, model=None, max_wheel=None):
         node.hold(v, w, dur)
         node.stop(pause)
 
-def run_validation(node, model, kind, target, speed):
-    """Advance or turn until the odometry says: 'target'; returns the odometry pose."""
-    s = [0.0, 0.0, 0.0]
-    state = {'t': None, 'dist': 0.0, 'turn': 0.0}
+def drive_segment(node, integ, kind, target, speed, accel, crawl, rate=50.0):
+    """Drive until the odometry reaches 'target'.
 
-    def integrate():
-        t = node.now()
-        if node.last_R is None or node.last_L is None:
-            return False
-        if state['t'] is not None:
-            dt = t - state['t']
-            if 0 < dt < 0.5:
-                v, w = model.wheels_to_twist(node.last_R, node.last_L)
-                s[0] += dt * v * math.cos(s[2])
-                s[1] += dt * v * math.sin(s[2])
-                s[2] = wrap(s[2] + dt * w)
-                state['dist'] += dt * v
-                state['turn'] += dt * w
-        state['t'] = t
-        if kind == 'straight':
-            return abs(state['dist']) >= target
-        return abs(state['turn']) >= math.radians(target)
-
+    straight: target = distance [m] from where the segment starts, sign of speed = direction.
+    turn:     target = ABSOLUTE unwrapped odometry heading [rad]; sign of speed = direction.
+    Returns True if reached before the timeout."""
+    sgn = 1.0 if speed >= 0 else -1.0
+    d0 = integ.dist
     if kind == 'straight':
-        v, w = speed, 0.0
-        timeout = 3.0 * target / max(abs(speed), 1e-3) + 5.0
+        span = abs(target)
     else:
-        v, w = 0.0, speed
-        timeout = 3.0 * math.radians(target) / max(abs(speed), 1e-3) + 5.0
-    reached = node.hold(v, w, timeout, rate=50.0, stop_fn=integrate)
-    node.stop(1.5)      # Keeps integrating braking in CSV
+        span = abs(target - integ.turn)
+    timeout = 3.0 * span / max(abs(speed), 1e-3) + 5.0
+    t_start = time.monotonic()
+    period = 1.0 / rate
+    nxt = t_start
+    while rclpy.ok() and time.monotonic() - t_start < timeout:
+        if kind == 'straight':
+            remaining = abs(target) - abs(integ.dist - d0)
+        else:
+            remaining = (target - integ.turn) * sgn
+        mag = profile_speed(speed, accel, crawl, time.monotonic() - t_start, remaining)
+        if mag is None:
+            return True
+        if time.monotonic() >= nxt:
+            if kind == 'straight':
+                node.send(sgn * mag, 0.0)
+            else:
+                node.send(0.0, sgn * mag)
+            nxt += period
+        rclpy.spin_once(node, timeout_sec=0.002)
+    return False
+
+
+def run_validation(node, model, kind, target, speed, accel=0.0, crawl=0.0):
+    """Advance or turn until the odometry says 'target'; returns the odometry pose
+    at the stop command. Integration continues during braking (it is in the CSV)."""
+    integ = node.integ = OdomIntegrator(model)
+    if kind == 'straight':
+        reached = drive_segment(node, integ, 'straight', target, speed, accel, crawl)
+    else:
+        goal = math.copysign(math.radians(target), speed)
+        reached = drive_segment(node, integ, 'turn', goal, speed, accel, crawl)
+    s, state = integ.snapshot()
+    node.stop(1.5)
     if not reached:
-        print('WARNING: The objective couldn\'t be reached in %.0f s; revise the encoders and signs.' % timeout)
+        print('WARNING: The objective couldn\'t be reached; revise the encoders and signs.')
+    return s, state
+
+
+def run_square(node, model, side, direction, v, w, accel, crawl, ang_accel, ang_crawl,
+               pause=1.0):
+    """UMBmark-style square: 4 x (straight 'side', turn 90 deg). Each turn ends at an
+    absolute odometry heading k*90 deg, so a previous overshoot is compensated."""
+    integ = node.integ = OdomIntegrator(model)
+    sgn = 1.0 if direction == 'ccw' else -1.0
+    reached = True
+    for k in range(1, 5):
+        print('  leg %d/4: straight %.2f m' % (k, side))
+        reached &= drive_segment(node, integ, 'straight', side, abs(v), accel, crawl)
+        node.stop(pause)
+        print('  leg %d/4: turn to %+.0f deg' % (k, sgn * 90 * k))
+        reached &= drive_segment(node, integ, 'turn', sgn * k * math.pi / 2, sgn * abs(w),
+                                 ang_accel, ang_crawl)
+        node.stop(pause)
+    s, state = integ.snapshot()
+    if not reached:
+        print('WARNING: a leg timed out; check encoders and signs.')
     return s, state
 
 
@@ -216,7 +313,7 @@ def main(argv=None):
     if '--ros-args' in argv:
         argv = argv[:argv.index('--ros-args')]
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('mode', choices=['sweep', 'straight', 'turn'])
+    p.add_argument('mode', choices=['sweep', 'straight', 'turn', 'square'])
     p.add_argument('--only', choices=['straight', 'turn'], default=None)
     p.add_argument('--yes', action='store_true', help='do not press Enter before each segment')
     p.add_argument('--distance', type=float, default=1.0, help='m (straight)')
@@ -225,14 +322,24 @@ def main(argv=None):
     p.add_argument('--config', default=None)
     p.add_argument('--note', default='')
     p.add_argument('--force', action='store_true', help='run even if another node publishes on the command topic')
+    p.add_argument('--out', default=None, help='campaign directory (default <calib_dir>/motion)')
+    p.add_argument('--side', type=float, default=1.0, help='m (square)')
+    p.add_argument('--dir', choices=['ccw', 'cw'], default='ccw', help='square direction')
+    p.add_argument('--turn-speed', type=float, default=None, help='rad/s for the square turns')
+    p.add_argument('--accel', type=float, default=0.0, help='m/s^2 ramp for straights (0 = step)')
+    p.add_argument('--crawl', type=float, default=0.06, help='m/s start/end speed of a ramp')
+    p.add_argument('--ang-accel', type=float, default=0.0, help='rad/s^2 ramp for turns (0 = step)')
+    p.add_argument('--ang-crawl', type=float, default=0.6, help='rad/s start/end speed of a ramp')
     a = p.parse_args(argv)
 
     cfg = load_config(a.config)
-    model = MotionModel(cfg['robot'].get('wheel_radius', 0.05), cfg['robot'].get('wheelbase', 0.19))
+    model, model_src = load_motion_model(cfg['robot'])
+    print('Model: r_R = %.5f m, r_L = %.5f m, L = %.4f m (%s)' % (
+        model.r_right, model.r_left, model.L, model_src))
     max_wheel = float(cfg['robot'].get('max_wheel_speed', 0.0) or 0.0)
     LIMITS['v'] = float(cfg['robot'].get('max_linear_speed', 0.0) or 0.0) or None
     LIMITS['w'] = float(cfg['robot'].get('max_angular_speed', 0.0) or 0.0) or None
-    out_dir = motion_dir()
+    out_dir = expand(a.out) if a.out else motion_dir()
     stamp = time.strftime('%Y%m%d_%H%M%S')
 
     rclpy.init()
@@ -255,20 +362,33 @@ def main(argv=None):
             path = node.save(out_dir / ('sweep_%s.csv' % stamp))
             print('\nSaved %s \nAnalyze with: ros2 run main_ros motion_noise_analysis' % path)
             return
+        v_def = min(0.15, 0.8 * max_wheel * model.r) if max_wheel else 0.15
+        w_def = min(1.0, 0.8 * 2 * max_wheel * model.r / model.L) if max_wheel else 1.0
         if a.speed is not None:
             speed = a.speed
-        elif a.mode == 'straight':      # 0.15 m/s or 80% of wheel limit
-            speed = min(0.15, 0.8 * max_wheel * model.r) if max_wheel else 0.15
         else:
-            speed = min(1.0, 0.8 * 2 * max_wheel * model.r / model.L) if max_wheel else 1.0
-        v_chk, w_chk = (speed, 0.0) if a.mode == 'straight' else (0.0, speed)
-        if not wheel_limit_ok(model, v_chk, w_chk, max_wheel):
-            sys.exit('--speed %.3f exceeds max_wheel_speed (%.2f rad/s) or of the limits of '
-                     'robot in puzzlebot.yaml.' % (speed, max_wheel))
-        target = a.distance if a.mode == 'straight' else a.angle
-        input('Place the robot at the starting mark (axis over the origin, facing +x). '
-            'Press Enter to start ')
-        s, st = run_validation(node, model, a.mode, target, speed)
+            speed = w_def if a.mode == 'turn' else v_def
+        w_sq = a.turn_speed if a.turn_speed is not None else w_def
+        checks = {'straight': [(speed, 0.0)], 'turn': [(0.0, speed)],
+                  'square': [(speed, 0.0), (0.0, w_sq)]}[a.mode]
+        for v_chk, w_chk in checks:
+            if not wheel_limit_ok(model, v_chk, w_chk, max_wheel):
+                sys.exit('Speed (v=%.3f, w=%.3f) exceeds max_wheel_speed (%.2f rad/s) or the '
+                         'robot limits in puzzlebot.yaml.' % (v_chk, w_chk, max_wheel))
+        prof = 'accel=%g;crawl=%g;ang_accel=%g;ang_crawl=%g' % (
+            a.accel, a.crawl, a.ang_accel, a.ang_crawl)
+        input('Place the robot on the start patch, mark the start pointers L and R on the floor '
+              '(or record the start pose), step back, and press Enter to start ')
+        if a.mode == 'square':
+            target = a.side
+            s, st = run_square(node, model, a.side, a.dir, speed, w_sq, a.accel, a.crawl,
+                               a.ang_accel, a.ang_crawl)
+            run_type = 'square_' + a.dir
+        else:
+            target = a.distance if a.mode == 'straight' else a.angle
+            acc, crw = (a.accel, a.crawl) if a.mode == 'straight' else (a.ang_accel, a.ang_crawl)
+            s, st = run_validation(node, model, a.mode, target, speed, acc, crw)
+            run_type = a.mode
         runs_csv = out_dir / 'runs.csv'
         try:
             with open(str(runs_csv), newline='') as f:
@@ -281,16 +401,17 @@ def main(argv=None):
             w = csv.DictWriter(f, fieldnames=RUNS_COLUMNS)
             if new:
                 w.writeheader()
-            w.writerow({'run': n_run, 'type': a.mode, 'target': target, 'speed': speed,
+            w.writerow({'run': n_run, 'type': run_type, 'target': target, 'speed': speed,
                         'csv': path.name, 'odom_x': '%.4f' % s[0], 'odom_y': '%.4f' % s[1],
                         'odom_theta_deg': '%.2f' % math.degrees(s[2]),
                         'odom_dist': '%.4f' % st['dist'],
                         'odom_turn_deg': '%.2f' % math.degrees(st['turn']),
-                        'real_x': '', 'real_y': '', 'real_theta_deg': '', 'note': a.note})
+                        'real_x': '', 'real_y': '', 'real_theta_deg': '',
+                        'note': (a.note + ';' if a.note else '') + prof})
         print('\nRun %d: odometry x=%.3f m, y=%.3f m, θ=%.1f°' % (
             n_run, s[0], s[1], math.degrees(s[2])))
-        print('Measure the ACTUAL pose of the wheel axle and record it in %s (columns real_x, '
-        'real_y, real_theta_deg).' % runs_csv)
+        print('Mark the end pointers F and B on the floor and enter both start and end points '
+              'for run %d in measurements.csv (see two_point_pose).' % n_run)
     except KeyboardInterrupt:
         print('\nAborted.')
     finally:
