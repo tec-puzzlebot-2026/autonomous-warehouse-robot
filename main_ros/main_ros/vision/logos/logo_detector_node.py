@@ -21,6 +21,9 @@ Parameters
     backend      auto | tensorrt | onnxruntime | ultralytics
     net          network input [w, h] (default 640 x 640, as exported)
     conf, nms_iou, max_det, enabled, max_rate_hz
+    references   folder with <company>.png: SIFT matching backs up the model (logo_match.py:
+                 a homography over the logo's features). "" = simulation/assets/logos of
+                 this package, "none" = model only
 
 The pre/post-processing and the backends are shared with the box detector
 (vision/boxes/near_box.py), so both run the same way on the Jetson.
@@ -30,6 +33,8 @@ The pre/post-processing and the backends are shared with the box detector
 import json
 import os
 import time
+
+from main_ros.vision.logos.logo_match import LogoMatcher, merge
 
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -91,6 +96,17 @@ class LogoDetectorNode(Node):
         self.det = LogoDetector(model, companies, p('backend', 'auto').value, net,
                                 float(p('conf', 0.5).value), float(p('nms_iou', 0.5).value),
                                 int(p('max_det', 10).value))
+        refs = str(p('references', '').value).strip()
+        if refs == '':
+            here = os.path.dirname(os.path.realpath(__file__))
+            refs = os.path.normpath(os.path.join(here, '..', '..', 'simulation', 'assets',
+                                                 'logos'))
+        self.matcher = None
+        if refs.lower() != 'none':
+            self.matcher = LogoMatcher.from_folder(os.path.expanduser(refs), companies)
+            if not self.matcher.companies:
+                self.get_logger().warn(f'no reference logos in {refs}: model only')
+                self.matcher = None
         self.enabled = bool(p('enabled', True).value)
         rate = float(p('max_rate_hz', 5.0).value)
         self.min_period = 1.0 / rate if rate > 0 else 0.0
@@ -101,8 +117,10 @@ class LogoDetectorNode(Node):
         self.create_subscription(Image, topic, self.on_image, qos)
         self.create_subscription(Bool, '~/enable', self.on_enable, 10)
         self.pub = self.create_publisher(String, '~/detections', 10)
-        self.get_logger().info(f'logo detector: {self.det.be.name} | companies {companies} | '
-                               f'{topic} | {"enabled" if self.enabled else "disabled"}')
+        match = (f'SIFT on {"/".join(self.matcher.companies)}' if self.matcher else 'no SIFT')
+        self.get_logger().info(f'logo detector: {self.det.be.name} + {match} | companies '
+                               f'{companies} | {topic} | '
+                               f'{"enabled" if self.enabled else "disabled"}')
 
     def on_enable(self, msg):
         if bool(msg.data) != self.enabled:
@@ -123,6 +141,8 @@ class LogoDetectorNode(Node):
             return
         t0 = time.perf_counter()
         dets = self.det.detect(frame)
+        if self.matcher is not None:
+            dets = merge(dets, self.matcher.detect(frame))
         stamp = msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec
         self.pub.publish(String(data=json.dumps({
             'stamp': stamp, 'frame': [int(frame.shape[1]), int(frame.shape[0])],

@@ -182,6 +182,8 @@ restock:
   opening_search: 2.5        # m round the drop zone where the dock openings are looked for
   opening_look_standoff: 0.75  # m in front of an opening to read its logo
   opening_look_turn_deg: 15.0  # turned toward the logo (left of the opening, seen from inside)
+  opening_near_m: 0.40       # m: Sendero stopped this close to that pose: read the logo there
+  logo_scan_deg: 25.0        # no logo in view: look this much left, then right (0 = off)
 
   # ── which box ────────────────────────────────────────────────────────────
   max_far_range: 3.0         # m, farther sightings are ignored (seen again from a closer viewpoint)

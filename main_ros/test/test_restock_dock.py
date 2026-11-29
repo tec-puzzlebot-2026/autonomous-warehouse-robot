@@ -519,3 +519,64 @@ def test_after_the_pick_it_finds_the_company_dock_by_its_logo_and_sets_the_box_i
     assert core.done and box.state == 'dock', ports.logs[-25:]
     assert known['soriene'].contains(box.x, box.y), (box.x, box.y)
     assert any('is the soriene dock' in t for t in ports.logs), ports.logs[-25:]
+
+
+def _deliver_with_unknown_docks(tmp_path, sees=None, stuck_short=False):
+    """The run of the test above. sees(core) -> may the logo reader see the logo now;
+    stuck_short: carrying the box, Sendero stops 15 cm short of the pose in front of an
+    opening, turned 14 deg off, and never reports the goal done."""
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    known = dict(ports.world_docks)
+    unknown = {'done': False}
+
+    def forget_docks():
+        if not unknown['done'] and core.world is not None and core.world.docks:
+            core.world.openings = [dataclasses.replace(d, company=None) for d in known.values()]
+            core.world.docks = {}
+            unknown['done'] = True
+        return False
+    plain = ports.messages
+
+    def messages(stream, since):
+        if stream != 'logos':
+            return plain(stream, since)
+
+        def gap(d):                                # robot -> the opening's mouth
+            mx = 0.5 * (d.entrance[0] + d.inside[0])
+            my = 0.5 * (d.entrance[1] + d.inside[1])
+            return math.hypot(mx - ports.pose[0], my - ports.pose[1])
+        c = min(known, key=lambda k: gap(known[k]))   # the logo of the opening in front
+        ok = gap(known[c]) < 1.3 and (sees is None or sees(core))
+        out = [{'company': c, 'conf': 0.9}] if ok else []
+        return [(since + 0.1 * k, {'detections': out}) for k in range(1, 4)]
+    ports.messages = messages
+    if stuck_short:
+        plain_nav = ports.navigate
+
+        def navigate(pose, profile):
+            if core.phase == 'OPENING_GO':
+                x, y, th = pose
+                ports.pose = [x - 0.15 * math.cos(th), y - 0.15 * math.sin(th),
+                              wrap(th + math.radians(14))]
+                return T.Handle(ports, 1e9)         # never done: the robot just stands
+            return plain_nav(pose, profile)
+        ports.navigate = navigate
+    T.run(core, ports, stop_when=forget_docks)
+    assert unknown['done']
+    return core, ports, box, known
+
+
+def test_carrying_sendero_stops_short_of_the_opening_it_reads_the_logo_from_there(tmp_path):
+    core, ports, box, known = _deliver_with_unknown_docks(tmp_path, stuck_short=True)
+    assert any('reading its logo from here' in t for t in ports.logs), ports.logs[-25:]
+    assert core.done and box.state == 'dock', ports.logs[-25:]
+    assert known['soriene'].contains(box.x, box.y), (box.x, box.y)
+
+
+def test_a_logo_out_of_view_is_found_by_turning_a_little(tmp_path):
+    core, ports, box, known = _deliver_with_unknown_docks(
+        tmp_path, sees=lambda core: core.ph.get('scan', 0) >= 1)
+    assert any('turning +25 deg to look again' in t for t in ports.logs), ports.logs[-25:]
+    assert core.done and box.state == 'dock', ports.logs[-25:]
+    assert known['soriene'].contains(box.x, box.y), (box.x, box.y)

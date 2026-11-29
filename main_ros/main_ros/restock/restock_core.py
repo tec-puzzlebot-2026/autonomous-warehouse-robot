@@ -218,6 +218,10 @@ class RestockSettings:
     opening_search: float = 2.5        # m around the drop zone
     opening_look_standoff: float = 0.75  # m in front of the opening's mouth
     opening_look_turn_deg: float = 15.0  # turned toward the logo (left of the opening)
+    # carrying a box, Sendero may stop short of that pose: within this, the logo is read
+    # from where the robot stands (after turning to the pose's heading)
+    opening_near_m: float = 0.40
+    logo_scan_deg: float = 25.0        # no logo in view: look this much left, then right
     # The far box detector runs the whole restocking (not only at the viewpoints).
     boxes_always_on: bool = True
     qr_pair_dt: float = 0.3            # s, QR and box outline must come from ~ the same frame
@@ -492,6 +496,8 @@ class RestockCore:
                 self._track_box(now)
                 if self.wait is not None:
                     self._watch_sendero_leg(now)
+            elif self.phase == 'OPENING_GO' and self.wait is not None:
+                self._watch_opening_leg(now)
         else:
             handler = getattr(self, '_tick_' + self.phase, None)
             if handler is not None:
@@ -2475,17 +2481,58 @@ class RestockCore:
             self._goto('FLOOR_GO', why=f'no opening shows the {box.company} logo')
             return
         o = min(left, key=lambda q: math.hypot(q.entrance[0] - here[0], q.entrance[1] - here[1]))
-        self.ph['opening'] = o
+        goal = self._opening_look_pose(o)
+        self.ph.update(opening=o, goal=goal, still_pose=None, still_since=self.p.now())
         self.detail = f'{box.id}: to a dock opening, to read its logo'
-        self._nav(self._opening_look_pose(o), self.s.profile_carrying,
+        self._nav(goal, self.s.profile_carrying,
                   lambda: self._goto('OPENING_LOOK', opening=o, tried=list(tried)),
                   lambda r: (self._event(f'{box.id}: opening unreachable ({r})'),
                              self._goto('OPENING_GO', tried=list(tried) + [o.entrance])),
                   'to the opening')
 
-    def _enter_OPENING_LOOK(self, opening=None, tried=()):
-        self.ph.update(opening=opening, tried=list(tried))
-        self.detail = f'{self.box.id}: reading the logo of the opening'
+    def _watch_opening_leg(self, now):
+        """Carrying a box, Sendero may not reach the exact pose in front of an opening
+        (the box makes the robot longer, the opening is near walls): once the robot is
+        close and has stood still for dock_still_s, read the logo from there, after
+        turning to the pose's heading."""
+        pose, ph, st = self.p.slam_pose(), self.ph, self.s
+        goal = ph.get('goal')
+        if pose is None or goal is None or ph.get('took_over'):
+            return
+        sp = ph.get('still_pose')
+        if sp is None or math.hypot(pose[0] - sp[0], pose[1] - sp[1]) > 0.02 or \
+                abs(wrap(pose[2] - sp[2])) > 0.05:
+            ph['still_pose'], ph['still_since'] = pose, now
+            return
+        if now - ph['still_since'] < st.dock_still_s:
+            return
+        off = math.hypot(pose[0] - goal[0], pose[1] - goal[1])
+        if off > st.opening_near_m:
+            return                      # far from it: Sendero's own recoveries go on
+        w, self.wait = self.wait, None
+        try:
+            w['h'].cancel()
+        except Exception:                      # noqa: BLE001
+            pass
+        self.p.cancel_motion()
+        ph['took_over'] = True
+        o, tried = ph['opening'], ph.get('_args', {}).get('tried', [])
+        turn = wrap(goal[2] - pose[2])
+        self._event(f'{self.box.id}: stopped {100 * off:.0f} cm from the pose in front of the '
+                    f'opening: reading its logo from here (turning {math.degrees(turn):+.0f} '
+                    f'deg first)')
+        if abs(turn) < math.radians(8):
+            self._goto('OPENING_LOOK', opening=o, tried=list(tried))
+            return
+        self._await(self.p.rotate(turn), st.drive_timeout_s,
+                    lambda: self._goto('OPENING_LOOK', opening=o, tried=list(tried)),
+                    lambda r: self._goto('OPENING_LOOK', opening=o, tried=list(tried)),
+                    'turn to the logo')
+
+    def _enter_OPENING_LOOK(self, opening=None, tried=(), scan=0):
+        self.ph.update(opening=opening, tried=list(tried), scan=scan)
+        self.detail = f'{self.box.id}: reading the logo of the opening' + (
+            f' (look {scan + 1}/{1 + 2 * (self.s.logo_scan_deg > 0)})' if scan else '')
         self._start_look(('logos',), self.s.logo_look_s)
 
     def _tick_OPENING_LOOK(self, now):
@@ -2502,6 +2549,18 @@ class RestockCore:
         o = ph['opening']
         tried = ph['tried'] + [o.entrance]
         if not counts:
+            # not in view (Sendero's heading, the logo's place beside the opening): look
+            # a little to the left, then to the right, before the next opening
+            scan, step = ph.get('scan', 0), math.radians(self.s.logo_scan_deg)
+            turns = [step, -2.0 * step] if step > 0 else []
+            if scan < len(turns):
+                self._event(f'{box.id}: no logo in view at the opening: turning '
+                            f'{math.degrees(turns[scan]):+.0f} deg to look again')
+                nxt = dict(opening=o, tried=ph['tried'], scan=scan + 1)
+                self._await(self.p.rotate(turns[scan]), self.s.drive_timeout_s,
+                            lambda: self._goto('OPENING_LOOK', **nxt),
+                            lambda r: self._goto('OPENING_LOOK', **nxt), 'logo scan turn')
+                return
             self._event(f'{box.id}: no logo read at the opening ({o.entrance[0]:.2f}, '
                         f'{o.entrance[1]:.2f})')
             self._goto('OPENING_GO', tried=tried)
