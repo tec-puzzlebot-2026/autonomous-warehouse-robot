@@ -230,6 +230,11 @@ class RestockSettings:
     # Where boxes go: 'docks' = the company's dock (the drop zone only when there is
     # none, or the QR cannot be read); 'drop_zone' = every box to the drop zone.
     deliver_to: str = 'docks'
+    # Debug (launch deliver_only:=<company>): the run starts as if a box of that company
+    # were on the forks. No real box: the lift goes up to debug_carry_height_mm, the robot
+    # goes straight to delivery and the run ends after the set-down.
+    debug_carry: str = ''
+    debug_carry_height_mm: float = 31.0
     # Box selection.
     max_far_range: float = 3.0         # m, farther sightings are ignored (seen again later)
     # A navigation goal the robot does not move for this long is given up (retried
@@ -709,10 +714,37 @@ class RestockCore:
             self._event(f'{len(ops)} dock opening(s) without a known company'
                         + (' near the drop zone' if w.drop_zone else '')
                         + ': the logo detector reads them when a box goes there')
-        if self.mission == 'full' or self.p.slam_localized():
+        if str(self.s.debug_carry or '').strip():
+            self._goto('DEBUG_CARRY')
+        elif self.mission == 'full' or self.p.slam_localized():
             self._goto(self._after_localize())
         else:
             self._goto('LOCALIZE')
+
+    def _enter_DEBUG_CARRY(self):
+        """deliver_only: a box of debug_carry 'on the forks' (none really), the lift up
+        to the carrying height, then straight to delivery."""
+        company = str(self.s.debug_carry).strip().lower()
+        if company not in self.s.companies:
+            self._hold_error(f'deliver_only: unknown company "{company}" '
+                             f'(one of {", ".join(self.s.companies)})', 'DEBUG_CARRY')
+            return
+        pose = self.p.slam_pose() or self.p.odom_pose() or (0.0, 0.0, 0.0)
+        box = Box('debug_box', float(pose[0]), float(pose[1]), 0, yaw=float(pose[2]),
+                  company=company, status='carried')
+        self.boxes.append(box)
+        self.box = box
+        self.p.set_carrying(True)
+        h = float(self.s.debug_carry_height_mm)
+        self._event(f'deliver_only: carrying a {company} box (no real box), forks up to '
+                    f'{h:.0f} mm, then delivery')
+        self.detail = f'deliver_only: forks up to {h:.0f} mm'
+        lift = getattr(self.p, 'lift_to', None)
+        if lift is None:
+            self._goto('DELIVER_GO')
+            return
+        self._await(lift(h), self.s.set_down_timeout_s, lambda: self._goto('DELIVER_GO'),
+                    lambda r: (self._event(r), self._goto('DELIVER_GO')), 'forks up')
 
     def _viewpoint_profile(self):
         """Sendero profile for the route and survey viewpoints: quick stops (patrol in
@@ -2754,6 +2786,9 @@ class RestockCore:
         self._event(f'{box.id}: {status.upper()} - {reason}')
         if self.log:
             self.log.box(box.record())
+        if str(self.s.debug_carry or '').strip():
+            self._finish(f'COMPLETE: deliver_only: {box.company} box {status} ({reason})')
+            return
         self._goto('RESUME_GO')
 
     def _finish(self, outcome):

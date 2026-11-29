@@ -580,3 +580,25 @@ def test_a_logo_out_of_view_is_found_by_turning_a_little(tmp_path):
     assert any('turning +25 deg to look again' in t for t in ports.logs), ports.logs[-25:]
     assert core.done and box.state == 'dock', ports.logs[-25:]
     assert known['soriene'].contains(box.x, box.y), (box.x, box.y)
+
+
+def test_deliver_only_starts_with_the_forks_up_and_ends_after_the_set_down(tmp_path):
+    """Launch deliver_only:=walnut: no box to find; the lift goes up, the robot takes
+    the (pretend) walnut box to the walnut dock, sets it down and the run ends."""
+    core, ports = make(tmp_path, [], debug_carry='walnut', debug_carry_height_mm=31.0)
+    held = T.SimBox(0.0, 0.0, 0.0, 0, 'walnut')
+    held.state = 'carried'
+    ports.carried = held
+    ports.lift_to = lambda h: (ports.calls.append(('lift', h)), T.Handle(ports, 0.5))[1]
+    T.run(core, ports)
+    assert core.done and 'deliver_only' in core.outcome, (core.outcome, ports.logs[-20:])
+    assert ('lift', 31.0) in ports.calls
+    assert not any(c[0] == 'pick' for c in ports.calls)
+    assert held.state == 'dock' and ports.world_docks['walnut'].contains(held.x, held.y)
+    assert not ports.carrying
+
+
+def test_deliver_only_with_an_unknown_company_stops_with_an_error(tmp_path):
+    core, ports = make(tmp_path, [], debug_carry='acme')
+    T.run(core, ports)
+    assert 'unknown company' in core.error

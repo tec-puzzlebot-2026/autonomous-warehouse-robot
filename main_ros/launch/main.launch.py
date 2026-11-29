@@ -19,10 +19,17 @@ One run, four stages; after each one the monitor waits for a key (S next, K skip
     map:=restock                     the newest saved map that has a drop zone
     start_pose:=origin | x,y,yaw     with map:=, the robot's pose is sent for you
     restock_only:=true               with map:=, straight on to stages 3 and 4
+    deliver_only:=<company>          restock_only, but the run starts as if a box of that
+                                     company were on the forks: lift up, straight to delivery
 
     Test restocking only (Isaac stopped and played, so the robot is at its start):
       ros2 launch main_ros main.launch.py mode:=sim map:=restock start_pose:=origin \
           restock_only:=true autostart:=true
+
+    Test the delivery only (no box needed: the forks go up empty and come down in the
+    trailer):
+      ros2 launch main_ros main.launch.py mode:=sim map:=restock start_pose:=origin \
+          deliver_only:=walnut autostart:=true
 
 The monitor is opened on the host PC by host.launch.py.
 Ctrl+C here halts the robot and closes every script. X in the monitor does
@@ -55,6 +62,8 @@ def generate_launch_description():
             'start_pose': ParameterValue(LaunchConfiguration('start_pose'), value_type=str),
             'restock_only': ParameterValue(LaunchConfiguration('restock_only'),
                                            value_type=bool),
+            'deliver_only': ParameterValue(LaunchConfiguration('deliver_only'),
+                                           value_type=str),
         }],
         # Give the Program Manager time to halt the robot and close every
         # script after Ctrl+C before launch escalates to SIGTERM / SIGKILL.
@@ -77,6 +86,10 @@ def generate_launch_description():
         DeclareLaunchArgument('restock_only', default_value='false',
                               description='with map:=, once localized: skip stage 2, plan '
                                           'the route and start restocking by itself'),
+        DeclareLaunchArgument('deliver_only', default_value='',
+                              description='with map:=, debug the delivery: start as if a '
+                                          'box of this company (soriene, emezon, walnut) '
+                                          'were on the forks'),
         manager,
         # The Program Manager closed (after X, or it crashed): end the launch.
         RegisterEventHandler(OnProcessExit(

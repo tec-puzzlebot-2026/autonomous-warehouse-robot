@@ -171,6 +171,11 @@ class ProgramManager(Node):
         start_pose = str(self.declare_parameter('start_pose', '').value or '').strip()
         restock_only = str(self.declare_parameter('restock_only', False).value
                            ).strip().lower() in ('true', '1', 'yes')
+        # Debug: start restocking as if a box of this company were on the forks (no real
+        # box: the lift goes up), straight to delivery. Implies restock_only.
+        deliver_only = str(self.declare_parameter('deliver_only', '').value or ''
+                           ).strip().lower()
+        restock_only = restock_only or bool(deliver_only)
         if self.mode not in ('sim', 'real'):
             raise ValueError(f'mode must be "sim" or "real", got "{self.mode}"')
         self.config_dir = os.path.dirname(cfg_file) if cfg_file else find_config_dir()
@@ -199,6 +204,10 @@ class ProgramManager(Node):
         if os.path.isfile(restock_file):
             with open(restock_file) as f:
                 self.restock_cfg = yaml.safe_load(f) or {}
+        if deliver_only:
+            self.restock_cfg.setdefault('restock', {})
+            self.restock_cfg['restock'] = dict(self.restock_cfg['restock'] or {},
+                                               debug_carry=deliver_only)
         self.store = ms.MissionStore(os.path.join(self.placeholders['maps_dir'], 'missions'))
         self.mission_folder = None
         self.start_folder = None
@@ -219,7 +228,8 @@ class ProgramManager(Node):
         if self.start_folder:
             self._log_line(f'map:={map_arg} -> {self.start_folder}'
                            + (f', start_pose {start_pose}' if start_pose else '')
-                           + (', restock_only' if restock_only else ''))
+                           + (', restock_only' if restock_only else '')
+                           + (f', deliver_only {deliver_only}' if deliver_only else ''))
 
         self.steps = self._load_steps()
         self.sup = ProcessSupervisor(self.log_dir, logger=self._log_line,

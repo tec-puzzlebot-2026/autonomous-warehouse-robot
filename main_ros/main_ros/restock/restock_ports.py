@@ -7,7 +7,8 @@ Program Manager's node (no extra node, no extra thread):
   motion      Sendero actions (/navigate_to_pose, /align), short odometry drives and
               turns of our own (/wheel/odom in, cmd_vel out: closing in on a box,
               into a trailer, the start-up search)
-  forklift    /forklift/pick_box and /forklift/set_down_box (warehouse_msgs)
+  forklift    /forklift/pick_box and /forklift/set_down_box (warehouse_msgs); the lift
+              height straight (/forklift/target_height_mm, current_height_mm: deliver_only)
   poses       /slam/pose (Planisferio), /ekf/pose and /ekf/status (Chris's EKF),
               /slam/set_pose (seed), /ekf/relocalize
   perception  the JSON topics of box_far, box_target, qr_reader, logo_detector and the
@@ -30,7 +31,7 @@ from nav_msgs.msg import Odometry
 from rclpy.qos import (QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy,
                        qos_profile_sensor_data)
 from sensor_msgs.msg import CameraInfo, LaserScan
-from std_msgs.msg import Bool, Empty, String
+from std_msgs.msg import Bool, Empty, Float64, String
 
 from main_ros.restock import geometry as G
 from main_ros.restock.break_away import BreakAway
@@ -41,6 +42,8 @@ DEFAULT_TOPICS = {
     'align_action': '/align',
     'pick_action': '/forklift/pick_box',
     'set_down_action': '/forklift/set_down_box',
+    'lift_goal': '/forklift/target_height_mm',
+    'lift_height': '/forklift/current_height_mm',
     'slam_pose': '/slam/pose',
     'slam_set_pose': '/slam/set_pose',
     'ekf_pose': '/ekf/pose',
@@ -93,6 +96,24 @@ class _Done:
 
     def cancel(self):
         pass
+
+
+class _LiftHandle:
+    """Done when the measured lift height is within tol_mm of the goal."""
+
+    def __init__(self, ports, goal_mm, tol_mm):
+        self.p, self.goal, self.tol = ports, goal_mm, tol_mm
+        self._canceled = False
+
+    def done(self):
+        h = self.p.lift_height
+        return self._canceled or (h is not None and abs(h - self.goal) <= self.tol)
+
+    def result(self):
+        return (False, 'canceled') if self._canceled else (True, '')
+
+    def cancel(self):
+        self._canceled = True
 
 
 class _ActionHandle:
@@ -251,6 +272,9 @@ class RestockPorts:
                              durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
         self.cmd_pub = node.create_publisher(Twist, t['cmd_vel'], 10)
         self.carry_pub = node.create_publisher(Bool, t['carrying'], latched)
+        self.lift_pub = node.create_publisher(Float64, t['lift_goal'], 10)
+        self.lift_height = None
+        node.create_subscription(Float64, t['lift_height'], self._on_lift_height, 10)
         self.seed_pub = node.create_publisher(PoseWithCovarianceStamped, t['slam_set_pose'], 10)
         self.reloc_pub = node.create_publisher(Empty, t['ekf_relocalize'], 10)
         self.enable_pubs = {s: node.create_publisher(Bool, t[s][1], 10) for s in STREAMS}
@@ -299,6 +323,9 @@ class RestockPorts:
             return
         if isinstance(data, dict) and not data.get('disabled'):
             self.buffers[stream].append((self.clock(), data))
+
+    def _on_lift_height(self, msg):
+        self.lift_height = float(msg.data)
 
     def _on_landmarks(self, msg):
         try:
@@ -532,6 +559,12 @@ class RestockPorts:
                           feedback=lambda fb: self.log(f'forklift: {fb.feedback.phase}'))
         self.forklift.append(h)
         return h
+
+    def lift_to(self, height_mm, tol_mm=3.0):
+        """Lift goal straight to the lift (forklift/target_height_mm), no PickBox: the
+        deliver_only debug raises the empty forks to the carrying height."""
+        self.lift_pub.publish(Float64(data=float(height_mm)))
+        return _LiftHandle(self, float(height_mm), tol_mm)
 
     @staticmethod
     def _judge_forklift(status, result):
