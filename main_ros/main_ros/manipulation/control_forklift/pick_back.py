@@ -85,6 +85,7 @@ class PhysicalPickBack(Node):
         self.carry_hits = self.static_hits = 0
         self.last_carry_sample = self.last_carry_echo = 0.
         self.load_confirmed = False
+        self.ir_seen = {1: 0, 2: 0}
         for kind, topic, key, sensor in (
             (Odometry, cfg.odom_topic, "odom", True),
             (LaserScan, cfg.scan_topic, "scan", True),
@@ -235,6 +236,28 @@ class PhysicalPickBack(Node):
                 -dx*math.sin(theta)+dy*math.cos(theta),
                 math.remainder(heading-theta, math.tau), speed)
 
+    # IR states that mean "something right against the sensor" (operate.py labels)
+    IR_COVERED = ("MENOR_12_CM", "LIMITE_12_CM")
+
+    def ir_cover(self, n):
+        """IR sensor n (1, 2) on the forks, for carry_sensor "ir_cover": 'covered' (the
+        box on the forks covers it: closer than its 12 cm minimum, or - when ir_cover_mm
+        is set - a reading within it), ('open', mm) (it sees something farther away), or
+        None (no fresh reading)."""
+        state = self.fresh(f"ir{n}_state", .65)
+        if state is None:
+            return None
+        if state.data in self.IR_COVERED:
+            return "covered"
+        if state.data != "OK":
+            return None
+        dist = self.fresh(f"ir{n}", .65)
+        if dist is None or not math.isfinite(dist.data):
+            return None
+        if self.cfg.ir_cover_mm > 0 and dist.data <= self.cfg.ir_cover_mm:
+            return "covered"
+        return ("open", float(dist.data))
+
     def ir1_mm(self):
         state, distance = self.fresh("ir1_state", .65), self.fresh("ir1", .65)
         if state is None or distance is None or state.data != "OK":
@@ -335,7 +358,10 @@ class PhysicalPickBack(Node):
         return float(np.median(x)) if len(x) >= 4 else None
 
     def carry_check(self, backed, scan, points):
-        if backed < .055:
+        if backed < .055 or self.cfg.carry_sensor == "none":
+            return
+        if self.cfg.carry_sensor == "ir_cover":
+            self.carry_check_ir_cover(backed)
             return
         if self.cfg.carry_sensor == "lidar":
             stamp = stamp_seconds(scan.header.stamp)
@@ -375,6 +401,34 @@ class PhysicalPickBack(Node):
             self.last_carry_echo = self._now()
         if self.static_hits >= 3:
             self.abort("IR1 indica que la caja quedó fija al retroceder")
+
+    def carry_check_ir_cover(self, backed):
+        """While backing out: the box travels with the forks, so the IR sensors stay
+        covered (their distance does not change). A box left on the shelf uncovers them
+        and its face moves away as the robot backs up: they read it farther and farther.
+        Three new readings in a row decide either way."""
+        fresh = []
+        for n in (1, 2):
+            seq = self.arrival_seq.get(f"ir{n}_state", 0)
+            if seq > self.ir_seen.get(n, 0):
+                self.ir_seen[n] = seq
+                fresh.append(self.ir_cover(n))
+        if not fresh:
+            return
+        if "covered" in fresh:
+            self.carry_hits, self.static_hits = self.carry_hits+1, 0
+        elif any(isinstance(r, tuple) for r in fresh):
+            # nothing against the sensors any more: the box is no longer on the forks
+            self.static_hits, self.carry_hits = self.static_hits+1, 0
+        else:
+            return
+        if self.carry_hits >= 3:
+            self.load_confirmed = True
+            self.last_carry_echo = self._now()
+        if self.static_hits >= 3:
+            far = max(r[1] for r in fresh if isinstance(r, tuple))
+            self.abort(f"IR descubiertos al retroceder {1000 * backed:.0f} mm (leen {far:.0f} "
+                       "mm): la caja quedó en su lugar")
 
     def _now(self):
         """Seconds on the node's clock: the simulation's clock with use_sim_time (Isaac
@@ -501,6 +555,29 @@ class PhysicalPickBack(Node):
             self.drive_command()
             if self.settled(self.lift_arrived() and abs(speed) <= .008, .35):
                 expected_face = self.target_forward - forward
+                if self.cfg.carry_sensor == "none":
+                    # no load sensor (the simulation: its LiDAR does not return the box
+                    # face 10 cm in front of it): the lift reaching its height is all
+                    self.retreat_start = forward
+                    self.carry_reference_mm = None
+                    self.carry_reference_backed = 0.
+                    self.load_confirmed = True
+                    self.announce("regresando", "elevador estabilizado (sin sensor de carga)")
+                    return
+                if self.cfg.carry_sensor == "ir_cover":
+                    # the box now sits on the forks, right in front of the IR sensors:
+                    # at least one must be covered before backing out
+                    reads = [self.ir_cover(n) for n in (1, 2)]
+                    if "covered" not in reads:
+                        self.abort("los IR no ven la caja sobre las horquillas antes del "
+                                   f"retroceso ({reads})")
+                        return
+                    self.retreat_start = forward
+                    self.carry_reference_mm = None
+                    self.carry_reference_backed = 0.
+                    self.ir_seen = {1: 0, 2: 0}
+                    self.announce("regresando", "elevador estabilizado, IR cubiertos por la caja")
+                    return
                 if self.cfg.carry_sensor == "lidar":
                     measurement = self.lidar_face(points, expected_face)
                     measured = None if measurement is None else 1000 * measurement
@@ -535,7 +612,8 @@ class PhysicalPickBack(Node):
             if self.finished:
                 return
             if self.settled(abs(speed) <= .008, .35):
-                if not self.load_confirmed or now-self.last_carry_echo > .8:
+                if self.cfg.carry_sensor != "none" and (
+                        not self.load_confirmed or now-self.last_carry_echo > .8):
                     self.abort("regresó sin confirmación reciente de carga")
                 else:
                     if self.completion_check is not None:

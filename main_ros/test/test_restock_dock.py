@@ -12,6 +12,7 @@ Run:  cd main_ros && python3 -m pytest test/test_restock_dock.py -v
 """
 # Author: Raymundo Gomez
 
+import dataclasses
 import math
 import os
 import sys
@@ -481,3 +482,40 @@ def test_at_the_pre_pose_another_box_in_view_is_not_rolled_in_on(tmp_path):
     assert any('no box is where ours should be' in t for t in ports.logs), ports.logs[-20:]
     assert core.phase == 'POST_PICK' and ports.carried is ours, ports.logs[-20:]
     first_pick_ok(ports)
+
+
+def test_after_the_pick_it_finds_the_company_dock_by_its_logo_and_sets_the_box_in(tmp_path):
+    """Stage 2 left the docks without companies (only the openings near the drop zone).
+    After the pick the robot drives to the openings one by one, reads each logo, and
+    when it reads the box's company it squares up, drives into that trailer and sets
+    the box down."""
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box])
+    known = dict(ports.world_docks)
+    unknown = {'done': False}
+
+    def forget_docks():
+        if not unknown['done'] and core.world is not None and core.world.docks:
+            core.world.openings = [dataclasses.replace(d, company=None) for d in known.values()]
+            core.world.docks = {}
+            unknown['done'] = True
+        return False
+    plain = ports.messages
+
+    def messages(stream, since):
+        if stream != 'logos':
+            return plain(stream, since)
+
+        def gap(d):                                # robot -> the opening's mouth
+            mx = 0.5 * (d.entrance[0] + d.inside[0])
+            my = 0.5 * (d.entrance[1] + d.inside[1])
+            return math.hypot(mx - ports.pose[0], my - ports.pose[1])
+        c = min(known, key=lambda k: gap(known[k]))   # the logo of the opening in front
+        out = [{'company': c, 'conf': 0.9}] if gap(known[c]) < 1.3 else []
+        return [(since + 0.1 * k, {'detections': out}) for k in range(1, 4)]
+    ports.messages = messages
+    T.run(core, ports, stop_when=forget_docks)
+    assert unknown['done']
+    assert core.done and box.state == 'dock', ports.logs[-25:]
+    assert known['soriene'].contains(box.x, box.y), (box.x, box.y)
+    assert any('is the soriene dock' in t for t in ports.logs), ports.logs[-25:]

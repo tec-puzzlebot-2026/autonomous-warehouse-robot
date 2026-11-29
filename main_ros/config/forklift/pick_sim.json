@@ -43,7 +43,7 @@
   "vision_mode": "bands",
   "static_transforms": {},
   "face_source": "rgb",
-  "carry_sensor": "lidar",
+  "carry_sensor": "ir_cover",
   "allow_vertical_crop": true,
   "check_ir_during_insertion": false,
   "min_reverse_speed_mps": 0.04,

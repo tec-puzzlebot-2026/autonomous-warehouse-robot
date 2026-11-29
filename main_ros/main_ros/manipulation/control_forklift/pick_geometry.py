@@ -58,6 +58,10 @@ class PickConfig:
     # slowest forward command while inserting: the simulated base does not move below
     # about 0.04 m/s, so the sim config raises it (the real base creeps at 0.018)
     min_drive_speed_mps: float = .018
+    # carry_sensor "ir_cover": the IR sensors read "closer than 12 cm" while the box is on
+    # the forks; a box whose face sits farther from them: set this to the reading [mm]
+    # under which a sensor counts as covered (0 = only the "closer than 12 cm" states)
+    ir_cover_mm: float = 0.0
 
     @classmethod
     def load(cls, path):
@@ -127,7 +131,8 @@ class PickConfig:
                 raise ValueError("HSV inválido")
         if any(a > b for a, b in zip(self.hsv_lower, self.hsv_upper)):
             raise ValueError("hsv_lower debe ser <= hsv_upper")
-        if self.face_source not in ("ir", "rgb") or self.carry_sensor not in ("ir", "lidar"):
+        if self.face_source not in ("ir", "rgb") or \
+                self.carry_sensor not in ("ir", "lidar", "ir_cover", "none"):
             raise ValueError("Fuentes de cara o confirmación inválidas")
         if self.vision_mode not in ("bands", "solid"):
             raise ValueError("vision_mode debe ser bands o solid")
