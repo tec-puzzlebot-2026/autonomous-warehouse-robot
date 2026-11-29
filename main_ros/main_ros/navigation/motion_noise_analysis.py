@@ -25,11 +25,11 @@ import math
 import sys
 
 import numpy as np
-import yaml
 
 from main_ros.navigation import motion_noise as mn
 from main_ros.navigation.motion_model import MotionModel, dead_reckon, wrap
-from main_ros.navigation.motion_config import load_config, motion_dir
+from main_ros.navigation.motion_config import (load_config, load_motion_model, merge_motion_model,
+                                               motion_dir)
 
 CHI2_3D0F_95 = 7.815
 
@@ -154,8 +154,12 @@ def main(argv=None):
     a = parse_args(sys.argv[1:] if argv is None else argv)
     cfg = load_config(a.config)
     rc, tc = cfg['robot'], cfg['test']
-    model = MotionModel(rc.get('wheel_radius', 0.05), rc.get('wheelbase', 0.19))
     out_dir = expand(a.out) if a.out else motion_dir()
+    # Calibrated geometry (r_R, r_L, L) if motion_model.yaml exists; nominal otherwise.
+    base_model, base_src = load_motion_model(rc, out_dir / 'motion_model.yaml')
+    model = MotionModel(base_model.r, base_model.L,
+                        wheel_radius_right=base_model.r_right,
+                        wheel_radius_left=base_model.r_left)
     out_dir.mkdir(parents=True, exist_ok=True)
     settle = a.settle if a.settle is not None else float(tc.get('settle_time', 1.0))
 
@@ -178,8 +182,8 @@ def main(argv=None):
     rep = Report()
     rep('# Motion model error margin (EKF prediction)')
     rep('')
-    rep('Robot: r = %.4f m, L = %.4f m. Data: %s' % (
-        model.r, model.L, ', '.join(str(s[0]) for s in sources
+    rep('Robot: r_R = %.5f m, r_L = %.5f m, L = %.4f m (from %s). Data: %s' % (
+        model.r_right, model.r_left, model.L, base_src, ', '.join(str(s[0]) for s in sources
     )))
 
     results = []
@@ -252,7 +256,8 @@ def main(argv=None):
     rep('The EKF uses the straight-line path for each wheel: σ = σ0 + k·|ω_wheel|, Σ_w = diag(σR², σL²) y '
         'Q_k = α·J Σ_w Jᵀ con J = (r·Δt/2)·[[cosθ, cosθ], [sinθ, sinθ], [2/L, −2/L]].')
     
-    model = MotionModel(model.r, model.L, (s0R, s0L), (kR, kL))
+    model = MotionModel(model.r, model.L, (s0R, s0L), (kR, kL),
+                        wheel_radius_right=model.r_right, wheel_radius_left=model.r_left)
     runs_path = expand(a.runs) if a.runs else out_dir / 'runs.csv'
     val = None
     if runs_path.is_file():
@@ -285,15 +290,24 @@ def main(argv=None):
     '(odometry only, without camera corrections).' % (
         v_ex, 1000 * sd[0], 1000 * sd[1], math.degrees(sd[2])))
 
-    result = {'motion_model': model.to_dict(),
-              'encoder_rate_hz': rate,
-              'fits': {'right': [s0R, kR, r2R], 'left': [s0L, kL, r2L],
-                       'v_straight': list(fv) if fv else None,
-                       'w_turn': list(fw) if fw else None},
-              'suggested': val or {}}
+    extra = {'encoder_rate_hz': rate,
+             'fits': {'right': [s0R, kR, r2R], 'left': [s0L, kL, r2L],
+                      'v_straight': list(fv) if fv else None,
+                      'w_turn': list(fw) if fw else None},
+             'suggested': val or {}}
     path = out_dir / 'motion_model.yaml'
-    with open(str(path), 'w') as f:
-        yaml.safe_dump(result, f, sort_keys=False)
+    # Merge, never overwrite: r_R, r_L, L (odom_calibrate bias) and a_* / alpha
+    # (odom_calibrate noise) live in the same file and must survive a sweep re-analysis.
+    owned = {'sigma0_right': s0R, 'sigma0_left': s0L, 'k_right': kR, 'k_left': kL,
+             'min_sigma': model.min_sigma}
+    if not path.is_file():
+        owned = model.to_dict()
+    elif base_model.noise_model == 'wheel_sigma' and model.alpha != 1.0:
+        owned['alpha'] = model.alpha      # legacy behaviour only
+    merge_motion_model(path, owned, extra)
+    rep('')
+    rep('Note: section 3 is superseded by `odom_calibrate` (start pose measured, ground-truth '
+        'error included). The geometry and increment-noise keys of motion_model.yaml were kept.')
     (out_dir / 'motion_report.md').write_text('\n'.join(rep.lines) + '\n')
     print('\nSaved: %s\n       %s' % (path, out_dir / 'motion_report.md'))
     if a.plots:

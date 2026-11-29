@@ -66,3 +66,48 @@ def load_config(path=None):
 
 def motion_dir():
     return expand(DEFAULT_NAV_CALIB_DIR) / 'motion'
+
+
+MOTION_MODEL_NAME = 'motion_model.yaml'
+
+
+def motion_model_path(path=None):
+    """Single source of truth for r_R, r_L, L and the process noise."""
+    return expand(path) if path else motion_dir() / MOTION_MODEL_NAME
+
+
+def load_motion_model(robot_cfg=None, path=None):
+    """Calibrated MotionModel if motion_model.yaml exists, else the nominal one.
+
+    Returns (model, source) where source is the file used or 'puzzlebot.yaml'.
+    """
+    from main_ros.navigation.motion_model import MotionModel
+    p = motion_model_path(path)
+    if p.is_file():
+        return MotionModel.load(p), str(p)
+    rc = robot_cfg or {}
+    return (MotionModel(rc.get('wheel_radius', 0.05), rc.get('wheelbase', 0.19),
+                        wheel_radius_right=rc.get('wheel_radius_right'),
+                        wheel_radius_left=rc.get('wheel_radius_left')),
+            'puzzlebot.yaml')
+
+
+def merge_motion_model(path, updates, extra=None):
+    """Update keys of motion_model.yaml in place, keeping every other key.
+
+    'updates' goes under motion_model:, 'extra' at the top level.
+    """
+    p = expand(path)
+    doc = {}
+    if p.is_file():
+        with open(str(p)) as f:
+            doc = yaml.safe_load(f) or {}
+    mm = dict(doc.get('motion_model', {}))
+    mm.update(updates)
+    doc['motion_model'] = mm
+    for k, v in (extra or {}).items():
+        doc[k] = v
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(p), 'w') as f:
+        yaml.safe_dump(doc, f, sort_keys=False)
+    return p
