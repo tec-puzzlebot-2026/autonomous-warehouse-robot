@@ -314,7 +314,6 @@ metadata.yaml
 **/voice/scripts/log_*.txt
 
 # model weights (remove these two lines if the team wants models in git)
-*.pt
 
 # python / ROS build
 __pycache__/
