@@ -46,3 +46,29 @@ def test_low_confidence_is_dropped_and_the_gate_can_be_off():
             {'cls': 0, 'conf': 0.95, 'box': [300, 50, 620, 460]}]
     assert detector(conf=0.9, min_color_fraction=0.15)._gate(img, dets) == []
     assert len(detector(conf=0.4, min_color_fraction=0.0)._gate(img, dets)) == 2
+
+
+def test_low_confidence_detections_are_listed_as_weak_with_the_best_conf():
+    """A box the model sees at 45 % (under conf 0.6): not a box, but listed apart as a
+    weak one, and the frame's best_conf says how close the model came."""
+    img = frame()
+    det = detector(conf=0.6, low_conf=0.3, min_color_fraction=0.15)
+    dets = [{'cls': 0, 'conf': 0.45, 'box': [100, 200, 220, 340]}]
+    assert det._gate(img, dets) == []
+    assert [b[:4] for b in det.weak_boxes] == [[100, 200, 220, 340]]
+    assert det.weak_boxes[0][4] == 0.45
+    assert det.dropped['best_conf'] == 0.45 and det.dropped['low_conf'] == 1
+    assert nb.conf_floor(det.s) == 0.3
+
+
+def test_a_big_camera_image_is_shrunk_by_averaging():
+    """1920 x 1440 into the 640 net: INTER_AREA (no aliasing), as a 640 camera would see."""
+    import cv2
+    rng = np.random.default_rng(0)
+    big = rng.integers(0, 255, (1440, 1920, 3), dtype=np.uint8)
+    s = dict(nb.DEFAULTS, roi=[0, 0, 640, 480], frame=[640, 480], net=[640, 640])
+    blob, meta = nb.preprocess(big, s)
+    area = cv2.resize(big, (640, 480), interpolation=cv2.INTER_AREA)
+    top = int(meta['pad'][1])
+    got = (blob[0].transpose(1, 2, 0)[top:top + 480, :, ::-1] * 255.0).round().astype(np.uint8)
+    assert np.abs(got.astype(int) - area.astype(int)).max() <= 1

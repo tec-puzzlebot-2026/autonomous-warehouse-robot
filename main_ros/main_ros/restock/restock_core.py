@@ -118,8 +118,17 @@ class RestockSettings:
     dock_look_gap: float = 0.55        # Sendero stops here (out of the box's costmap)
     dock_pre_gap: float = 0.30         # pre-pose: square, centered, QR read (whole box in view)
     dock_handoff_gap: float = 0.12     # where PickBox (pick_back) starts
-    # The one box detector docking uses (box_target: the near model, if it sees better).
+    # The box detector that runs the whole time (Sendero leg, moves): the far model.
     dock_stream: str = 'box_far'
+    # The ones a LOOK reads (the robot stands still): the far and the near model
+    # together (more chances to see the box; the near one runs only during looks).
+    dock_streams: tuple = ('box_far', 'box_target')
+    # The QR code as a second source: where the detectors miss the box, its corners put
+    # the face (box_dock.qr_face). qr_size_m: its side [m], the black square edge to edge
+    # (no white border); 0 = learn it from the looks that see both box and QR code.
+    qr_size_m: float = 0.054
+    dock_min_qr: int = 2               # QR sightings a look needs to place the face
+    dock_qr_spread_deg: float = 3.0    # QR planes that scatter more: their direction unused
     dock_look_s: float = 1.0           # s of frames per look (after look_settle_s)
     dock_look_max_s: float = 3.0       # a look with too few frames goes on this long
     dock_min_frames: int = 3
@@ -247,7 +256,7 @@ class RestockSettings:
     def from_dict(cls, d):
         d = dict(d or {})
         known = {k: v for k, v in d.items() if k in cls.__dataclass_fields__}
-        for k in ('companies', 'level_heights'):
+        for k in ('companies', 'level_heights', 'dock_streams'):
             if k in known:
                 known[k] = tuple(known[k])
         return cls(**known)
@@ -1320,7 +1329,7 @@ class RestockCore:
             if yaw is not None:
                 box.yaw = self.dock['map_yaw'] = yaw
         self.p.send_velocity(0.0, 0.0)
-        self._vision(st.dock_stream, 'qr')
+        self._vision(*self._look_streams(), 'qr')
         self.ph.update(stage=stage, extended=extended)
         self.ph['look_from'] = self.p.now() + st.look_settle_s
         self.ph['look_until'] = self.ph['look_from'] + st.dock_look_s
@@ -1353,18 +1362,19 @@ class RestockCore:
         """The face from the frames of this look. A dict with 'line' (odometry frame),
         'line_map', 'text' (the log line), or 'why' (no measurement).
 
-        Every frame: each detected box is fitted (box_dock.fit_face: its left and right
-        edges, the box's known size and face direction); ours is the one nearest to
-        where we track it. The face direction: a rack box's from the map (the rack's
-        axis), a floor box's from the bottom edge of its outline (the QR code tells
+        Two sources. The box detectors (every one in dock_streams): each detected box is
+        fitted (box_dock.fit_face: its left and right edges, the box's known size and face
+        direction); ours is the one nearest to where we track it. The QR code (when the
+        detectors miss the box): its 4 corners and its size (qr_size_m) put the face's
+        center (box_dock.qr_face). The face direction: a rack box's from the map (the
+        rack's axis), a floor box's from the bottom edge of its outline (the QR code tells
         which face is the front). The median over the frames is the face."""
         box, st = self.box, self.s
         cam, pose, odom = self.p.camera(), self.p.slam_pose(), self._odom()
         if cam is None or pose is None or odom is None:
             return {'why': 'no camera info or no pose'}
-        msgs = self._messages(st.dock_stream)
-        if not msgs:
-            return {'why': f'no frames from {st.dock_stream} (detector off or slow)'}
+        streams = self._look_streams()
+        msgs = sorted((m for v in streams for m in self._messages(v)), key=lambda m: m[0])
         rel = G.relative(pose, (box.x, box.y, 0.0))
         expect = (rel[0], rel[1])                       # tracked box center, base_link
         radius = st.dock_match_near_m if self.dock.get('line') else st.dock_match_m
@@ -1386,14 +1396,33 @@ class RestockCore:
         if box.yaw is not None:
             q = round(box.yaw / (math.pi / 2)) * (math.pi / 2)
             alts.insert(0, wrap(q - pose[2]))
+        got = ([], [])
+        self._match_fits = []
         for radius, unique in tiers:
             self._match_fits = []
             got = self._match_frames(cam, msgs, expect, z, n0, radius, unique, alts)
             if len(got[0]) >= st.dock_min_frames:
                 break
         matched, why = got
-        mask_n, qr_n, qr_text, located = [], [], [], 0
         qr_msgs = self._messages('qr')
+        qrs = self._qr_points(cam, qr_msgs, expect, n_map if n_map is not None else n0,
+                              st.dock_match_far_m if not self.dock.get('line') else radius)
+        with_box = sum(1 for _, d in msgs if d.get('found') or d.get('all') or d.get('weak')
+                       or d.get('weak_target'))
+        if len(matched) < max(st.dock_min_frames, 0.25 * with_box):
+            if len(qrs['pts']) >= st.dock_min_qr and qrs['size']:
+                return self._measure_qr(stage, cam, pose, odom, qrs, n_map, n0, msgs)
+            seen = (f'{len(matched)} of {len(msgs)} frames with our box' if msgs else
+                    f'no frames from {"/".join(streams)} (detector off or slow)')
+            common = max(set(why), key=why.count) if why else ''
+            qr_why = ''
+            if qrs['pts'] and not qrs['size']:
+                qr_why = '; a QR code is seen but qr_size_m is not set'
+            elif qrs['pts']:
+                qr_why = f'; {len(qrs["pts"])} QR sightings (need {st.dock_min_qr})'
+            return {'why': seen + (f' (else: {common})' if common else '') + qr_why,
+                    'turn': self._turn_hint(cam, msgs, expect)}
+        mask_n, qr_n, qr_text, located = [], [], [], 0
         for t, c, frame in matched:
             if c.get('polygon'):
                 nm, _ = BD.outline_face(cam, c['polygon'], frame, self.spec, z)
@@ -1419,13 +1448,6 @@ class RestockCore:
                         yq = G.quad_normal_yaw(cam, quad)
                         if yq is not None:
                             qr_n.append(yq)
-        with_box = sum(1 for _, d in msgs if d.get('found') or d.get('all') or d.get('weak')
-                       or d.get('weak_target'))
-        if len(matched) < max(st.dock_min_frames, 0.25 * with_box):
-            seen = f'{len(matched)} of {len(msgs)} frames with our box'
-            common = max(set(why), key=why.count) if why else ''
-            return {'why': seen + (f' (else: {common})' if common else ''),
-                    'turn': self._turn_hint(cam, msgs, expect)}
         # The face direction. From the image: the bottom edge of the outline (the QR code
         # says which face is the front), else the QR code's own plane. A rack box: the
         # rack's axis on the map, unless the image clearly disagrees (then the box does
@@ -1435,6 +1457,7 @@ class RestockCore:
                 abs(wrap(v - n_mask)) for v in mask_n) > math.radians(st.dock_mask_spread_deg)):
             n_mask = None              # too few outlines, or they disagree (an oblique "L")
         n_qr = BD.circular_median(qr_n) if qr_n else None
+        n_qr_ok = self._qr_direction(qr_n)
         n_img, how_img = None, ''
         # the prior direction that fitted (the matching may have needed another one), and
         # box -> robot (base_link) from where the camera sees the box now
@@ -1459,8 +1482,10 @@ class RestockCore:
                 if k:
                     how_img = f'bottom edge, turned {90 * k:+d} deg to the QR face'
                 n_img = wrap(n_mask + k * math.pi / 2)
+        elif n_qr_ok is not None:
+            n_img, how_img = n_qr_ok, 'QR plane'        # consistent sightings only
         elif n_qr is not None and n_map is None:
-            n_img, how_img = n_qr, 'QR code'            # a rough plane: never over the map
+            n_img, how_img = n_qr, 'QR plane (rough)'
         if n_img is not None and not faces_robot(n_img):
             n_img = None                                # not a face it can be looking at
         if n_qr is not None:
@@ -1505,6 +1530,8 @@ class RestockCore:
                 if f is not None and BD.plausible(f):
                     fits.append(f)
             if len(fits) < st.dock_min_frames:
+                if len(qrs['pts']) >= st.dock_min_qr and qrs['size']:
+                    return self._measure_qr(stage, cam, pose, odom, qrs, n_map, n0, msgs)
                 return {'why': f'{len(fits)} usable frames'}
             x, y, _ = BD.fuse(fits)
             good = BD.inliers(fits, (x, y), 0.03 if stage == 'far' else 0.015)
@@ -1518,6 +1545,138 @@ class RestockCore:
             lv_note = new[1]
             box.level = new[0]
             z = self._level_z(box.level)
+        qr_note = self._qr_size_note(cam, qrs, x, y)
+        weak = sum(1 for _, c, _ in matched if c['weak'])
+        src = (f'{len(fits)}/{len(msgs)} box frames' + (f' ({weak} weak)' if weak else ''))
+        return self._finish_measure(stage, pose, odom, x, y, normal, how, spread, src,
+                                    lv_note + lid_note + qr_note, qr_text, located)
+
+    def _look_streams(self):
+        """The box detectors a look reads (dock_streams), the tracking one first."""
+        out = [self.s.dock_stream]
+        for v in self.s.dock_streams or ():
+            if v and v not in out:
+                out.append(v)
+        return out
+
+    def _qr_size(self):
+        """Side of the QR codes [m]: qr_size_m, else what the looks measured (or None)."""
+        if self.s.qr_size_m > 0:
+            return self.s.qr_size_m
+        est = getattr(self, 'qr_size_seen', [])
+        return float(np.median(est)) if est else None
+
+    def _qr_points(self, cam, qr_msgs, expect, normal, radius):
+        """The QR codes of this look near where our box is: {'pts': [(x, y, z, normal,
+        quad, text)], 'size': the side used, or None}. Without a size they are placed at
+        a nominal 5 cm, only to match them to the box (and to measure their size)."""
+        size = self._qr_size()
+        nominal = size or 0.05
+        out = []
+        half = 0.5 * self.spec.depth
+        for _, q in qr_msgs:
+            quads = [(c.get('corners'), str(c.get('text', '')).strip().lower())
+                     for c in q.get('codes', []) if c.get('corners')]
+            for quad in q.get('located') or []:
+                if quad and not any(np.allclose(np.asarray(quad, float), np.asarray(c, float),
+                                                atol=3.0) for c, _ in quads if c):
+                    quads.append((quad, ''))
+            for quad, text in quads:
+                if not quad or len(quad) != 4:
+                    continue
+                r = BD.qr_face(cam, quad, nominal)
+                if r is None:
+                    continue
+                n = r[3] if r[3] is not None else normal
+                ctr = (r[0] - half * math.cos(n), r[1] - half * math.sin(n))
+                if self._match_error(ctr, expect) <= radius:
+                    out.append((r[0], r[1], r[2], r[3], quad, text))
+        return {'pts': out, 'size': size}
+
+    def _measure_qr(self, stage, cam, pose, odom, qrs, n_map, n0, msgs):
+        """The face from the QR code alone (the box detectors missed the box)."""
+        st, box = self.s, self.box
+        pts = qrs['pts']
+        x = float(np.median([p[0] for p in pts]))
+        y = float(np.median([p[1] for p in pts]))
+        keep = [p for p in pts if math.hypot(p[0] - x, p[1] - y) <= 0.03]
+        if len(keep) >= st.dock_min_qr:
+            pts = keep
+            x = float(np.median([p[0] for p in pts]))
+            y = float(np.median([p[1] for p in pts]))
+        spread = max(math.hypot(p[0] - x, p[1] - y) for p in pts)
+        away = math.atan2(-y, -x)
+        normals = [p[3] for p in pts if p[3] is not None]
+        n_qr = self._qr_direction(normals)
+        if n_qr is not None and math.cos(wrap(n_qr - away)) <= 0.3:
+            n_qr = None                                 # not a face it can be looking at
+        if n_qr is not None:
+            box.front_yaw = wrap(pose[2] + n_qr)
+        d_mod = None
+        if n_qr is not None and n_map is not None:
+            d_mod = wrap(n_qr - n_map)
+            d_mod -= round(d_mod / (math.pi / 2)) * (math.pi / 2)
+        if n_map is not None and (d_mod is None or abs(d_mod) <=
+                                  math.radians(st.dock_map_agree_deg)):
+            normal, how = n_map, 'map (rack axis)'
+            if d_mod is not None:
+                how += f'; the QR plane says {math.degrees(d_mod):+.1f} deg'
+        elif n_map is not None:
+            normal = wrap(n_map + d_mod)
+            how = f'QR plane ({math.degrees(d_mod):+.0f} deg off the rack axis)'
+        elif n_qr is not None:
+            normal, how = n_qr, 'QR plane'
+        else:
+            normal = n0 if math.cos(wrap(n0 - away)) > 0.3 else away
+            how = 'the last look' if box.yaw is not None else 'facing the robot'
+        x, y, lid_note = self._lidar_correct(odom, x, y, normal)
+        texts = [p[5] for p in pts if p[5] in st.companies]
+        src = (f'QR code ({len(pts)} sightings, {100 * qrs["size"]:.1f} cm; box detectors: '
+               f'none of {len(msgs)} frames)')
+        return self._finish_measure(stage, pose, odom, x, y, normal, how, spread, src,
+                                    lid_note, texts, len(pts))
+
+    def _qr_direction(self, normals):
+        """The QR plane's outward normal (base_link) from several sightings, when they
+        agree (at least 3, half of them within dock_qr_spread_deg of the median: the sim's
+        1920 px camera gives ~1 deg at the pre-pose); else None."""
+        if len(normals) < 3:
+            return None
+        n = BD.circular_median(normals)
+        dev = sorted(abs(wrap(v - n)) for v in normals)
+        if dev[len(dev) // 2] > math.radians(self.s.dock_qr_spread_deg):
+            return None
+        return n
+
+    def _qr_size_note(self, cam, qrs, x, y):
+        """Measure the QR codes' size with the box: the box's width puts the face; a QR
+        code placed at a nominal size lands along the same ray, too near or too far by
+        the ratio of the sizes. Kept for looks without a box detection (qr_size_m 0)."""
+        pts = qrs['pts']
+        if not pts:
+            return ''
+        nominal = qrs['size'] or 0.05
+        cx, cy, cz = (float(v) for v in cam.T[:3, 3])
+        est = []
+        for px_, py_, pz_, _, _, _ in pts:
+            d_qr = math.sqrt((px_ - cx) ** 2 + (py_ - cy) ** 2 + (pz_ - cz) ** 2)
+            d_box = math.sqrt((x - cx) ** 2 + (y - cy) ** 2 + (pz_ - cz) ** 2)
+            if d_qr > 0.05:
+                est.append(nominal * d_box / d_qr)
+        if not est:
+            return ''
+        size = float(np.median(est))
+        self.qr_size_seen = (getattr(self, 'qr_size_seen', []) + [size])[-20:]
+        note = f'; QR code {100 * size:.1f} cm across by the box\'s width'
+        if self.s.qr_size_m > 0 and abs(size - self.s.qr_size_m) > 0.1 * self.s.qr_size_m:
+            note += f' (qr_size_m says {100 * self.s.qr_size_m:.1f}: measure it)'
+        return note
+
+    def _finish_measure(self, stage, pose, odom, x, y, normal, how, spread, src, notes,
+                        qr_text, located):
+        """The face line from the face (base_link x, y, normal): odometry and map frames,
+        the box's new place, the QR votes and the log line."""
+        st, box = self.s, self.box
         line = BD.to_frame(odom, x, y, normal)
         a, e, psi = BD.line_coords(odom, line)
         gap = a - st.robot_front_x
@@ -1532,13 +1691,11 @@ class RestockCore:
         votes = self.dock['qr']
         qr_note = ('; QR ' + ', '.join(f'{k} x{v}' for k, v in votes.items()) if votes else
                    ('; QR code seen, not read' if located else '; no QR code seen'))
-        weak = sum(1 for _, c, _ in matched if c['weak'])
         text = (f'{box.id} look ({"Sendero stop" if stage == "far" else "pre-pose"}): '
-                f'{len(fits)}/{len(msgs)} frames' + (f' ({weak} colour-gated)' if weak else '')
-                + f', face {100 * gap:.1f} cm ahead of the fork tips, {100 * e:+.1f} cm '
+                f'{src}, face {100 * gap:.1f} cm ahead of the fork tips, {100 * e:+.1f} cm '
                 f'off its center line, {math.degrees(psi):+.1f} deg off square; direction '
-                f'from {how}; spread {100 * spread:.1f} cm; level {box.level}'
-                + lv_note + lid_note + qr_note)
+                f'from {how}; spread {100 * spread:.1f} cm; level {box.level}' + notes
+                + qr_note)
         return {'line': line, 'line_map': line_map, 'text': text, 'spread': spread}
 
     def _match_frames(self, cam, msgs, expect, z, n0, radius, unique, normals=()):
@@ -1593,7 +1750,7 @@ class RestockCore:
         if len(e_face) < 2:
             return None
         ef, eg = float(np.median(e_face)), float(np.median(e_side))
-        if eg < 0.4 * ef and ef - eg > 10.0:
+        if eg < 0.4 * ef and ef - eg > 10.0 * BD.px_scale(matched[0][2]):
             return (f'the face seen is a {100 * self.spec.depth:.0f} cm side (top/bottom '
                     f'{eg:.0f} px off as a side, {ef:.0f} px as the face): the '
                     f'{100 * self.spec.width:.0f} cm face next to it')
@@ -1657,8 +1814,9 @@ class RestockCore:
         if len(med) < 2 or box.level not in med:
             return None
         best = min(med, key=med.get)
+        k_px = BD.px_scale(matched[0][2]) if matched else 1.0
         if best != box.level and med[best] < 0.4 * med[box.level] and \
-                med[box.level] - med[best] > 12.0:
+                med[box.level] - med[best] > 12.0 * k_px:
             return best, (f'; level {box.level} -> {best} (image: top/bottom '
                           f'{med[box.level]:.0f} px off at level {box.level}, '
                           f'{med[best]:.0f} px at {best})')
@@ -1778,6 +1936,7 @@ class RestockCore:
     def _enter_BOX_MOVE(self, a_goal):
         box = self.box
         self.dock['moves'] += 1
+        self._vision(self.s.dock_stream)            # the near model only runs in looks
         odom = self._odom()
         px, py, heading = BD.pose_on_line(self.dock['line'], a_goal)
         a, e, psi = BD.line_coords(odom, self.dock['line'])
@@ -1815,6 +1974,7 @@ class RestockCore:
 
     def _enter_BOX_ROLL(self, a_goal, then='pick'):
         st = self.s
+        self._vision(st.dock_stream)                # the near model only runs in looks
         odom = self._odom()
         a, _, _ = BD.line_coords(odom, self.dock['line'])
         if a < a_goal - 0.005 and then == 'pick':

@@ -28,18 +28,38 @@ from main_ros.restock.geometry import wrap  # noqa: E402
 
 DOCK = dict(look_settle_s=0.2, look_s=0.5, read_s=0.5, acquire_s=0.4, logo_look_s=0.4,
             survey=False, approach_mode='vision', no_qr_company='walnut',
-            robot_front_x=0.18, dock_look_s=0.5, level_heights=(0.0, 0.02, 0.20))
+            robot_front_x=0.18, dock_look_s=0.5, level_heights=(0.0, 0.02, 0.20),
+            qr_size_m=0.06)
 SIM_MOUNT = (0.0939, 0.0, 0.235, 0.0, 0.3054, 0.0)
+BOXES = ('box_far', 'box_target')
 
 
-def make(tmp_path, boxes, **kw):
+def make(tmp_path, boxes, hires=False, **kw):
+    """hires: the sim camera at 1920 x 1440 (fx 1585), as Isaac renders it now."""
     core, ports = T.make_core(tmp_path, boxes, settings=rc.RestockSettings(**dict(DOCK, **kw)))
     ports.spec = core.spec                      # same level heights as the robot's config
-    ports.cam = G.Camera(528.4, 528.4, 320.0, 240.0, SIM_MOUNT, 0.0)
+    k = 3.0 if hires else 1.0
+    ports.cam = G.Camera(528.4 * k, 528.4 * k, 320.0 * k, 240.0 * k, SIM_MOUNT, 0.0)
+    ports.frame_wh = (int(640 * k), int(480 * k))
     ports.Tinv = np.linalg.inv(ports.cam.T)
     ports.silhouette, ports.lidar, ports.pick_rule = 'cuboid', 'behind', 'pick_back'
     ports.frame_hz = 10.0
     return core, ports
+
+
+def blind(core, ports, when, streams=BOXES):
+    """The given detectors see nothing while when() holds."""
+    plain = ports.messages
+
+    def messages(stream, since):
+        out = plain(stream, since)
+        if stream in streams and when():
+            if stream == 'qr':
+                return [(t, {'stamp': t, 'codes': [], 'located': []}) for t, _ in out]
+            return [(t, {'found': False, 'stamp': t, 'all': [], 'dropped': {'raw': 0}})
+                    for t, _ in out]
+        return out
+    ports.messages = messages
 
 
 def spy(core):
@@ -235,15 +255,7 @@ def test_docks_on_its_own_box_with_another_one_beside_it(tmp_path):
 def test_box_not_found_at_the_sendero_stop_backs_off_then_gives_up(tmp_path):
     box = T.box_on_rack('soriene')
     core, ports = make(tmp_path, [box])
-    plain = ports.messages
-
-    def messages(stream, since):
-        out = plain(stream, since)
-        if core.phase.startswith('BOX_') and stream == 'box_far':
-            return [(t, {'found': False, 'stamp': t, 'all': [], 'dropped': {'raw': 0}})
-                    for t, _ in out]
-        return out
-    ports.messages = messages
+    blind(core, ports, lambda: core.phase.startswith('BOX_'), BOXES + ('qr',))
     T.run(core, ports, stop_when=lambda: core.phase == 'RESUME_GO')
     assert any('backing off' in t for t in ports.logs), ports.logs[-15:]
     assert core.boxes[0].status == 'lost', ports.logs[-15:]
@@ -253,14 +265,8 @@ def test_box_not_found_at_the_sendero_stop_backs_off_then_gives_up(tmp_path):
 def test_no_frames_at_the_pre_pose_rolls_in_on_the_first_look(tmp_path):
     box = T.box_on_rack('soriene')
     core, ports = make(tmp_path, [box])
-    plain = ports.messages
-
-    def messages(stream, since):
-        out = plain(stream, since)
-        if core.phase == 'BOX_LOOK' and core.ph.get('stage') == 'near' and stream == 'box_far':
-            return []
-        return out
-    ports.messages = messages
+    blind(core, ports, lambda: core.phase == 'BOX_LOOK' and core.ph.get('stage') == 'near',
+          BOXES + ('qr',))
     T.run(core, ports)
     assert any('rolling in on the one from the Sendero stop' in t for t in ports.logs)
     assert core.done and box.state == 'dock', ports.logs[-15:]
@@ -293,23 +299,73 @@ def test_pause_while_rolling_in_resumes_with_a_fresh_look(tmp_path):
     assert core.done and box.state == 'dock', ports.logs[-15:]
 
 
-def test_one_box_model_runs_the_whole_time(tmp_path):
+def test_the_far_model_runs_the_whole_time_the_near_one_only_in_looks(tmp_path):
     """The far model keeps running while Sendero drives to the box (warm and with frames
-    at the stop), the near model is never switched on."""
+    at the stop); the near model joins only while the robot stands still for a look."""
     box = T.box_on_rack('soriene')
     core, ports = make(tmp_path, [box])
-    plain = ports.navigate
-    seen = []
+    plain_nav, plain_enable = ports.navigate, ports.enable
+    seen, near_on = [], []
 
     def navigate(pose, profile):
         if core.phase == 'APPROACH':
             seen.append(dict(ports.enabled))
-        return plain(pose, profile)
-    ports.navigate = navigate
-    T.run(core, ports)
-    assert seen and all(s.get('box_far') for s in seen), seen
-    assert not any(st == 'box_target' and on for _, st, on in ports.enable_log)
+        return plain_nav(pose, profile)
+
+    def enable(stream, on):
+        if stream == 'box_target' and on:
+            near_on.append(core.phase)
+        return plain_enable(stream, on)
+    ports.navigate, ports.enable = navigate, enable
+    phase_on = []
+    T.run(core, ports, stop_when=lambda: phase_on.append(
+        (core.phase, ports.enabled.get('box_target'))) and False)
+    assert seen and all(s.get('box_far') and not s.get('box_target') for s in seen), seen
+    assert near_on and all(p == 'BOX_LOOK' for p in near_on), near_on
+    assert not any(on for p, on in phase_on if p in ('APPROACH', 'BOX_ROLL', 'BOX_MOVE'))
     assert core.done and box.state == 'dock'
+
+
+def test_docks_by_the_qr_code_when_the_box_detectors_see_nothing(tmp_path):
+    """Both box models blind at the box (the sim run of 29 Nov: "model found nothing"
+    with the box in plain view): the QR code's corners place the face."""
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box], hires=True)
+    blind(core, ports, lambda: core.phase.startswith('BOX_'))
+    T.run(core, ports)
+    looks = [t for t in ports.logs if ' look (' in t]
+    assert looks and all('QR code (' in t for t in looks), looks
+    assert core.done and box.state == 'dock', ports.logs[-15:]
+    assert core.per_company()['soriene'] == 1
+    first_pick_ok(ports)
+
+
+def test_the_qr_codes_size_is_measured_by_the_box(tmp_path):
+    box = T.box_on_rack('soriene')
+    core, ports = make(tmp_path, [box], hires=True, qr_size_m=0.0)
+    T.run(core, ports, stop_when=lambda: core.phase == 'PICK')
+    notes = [t for t in ports.logs if 'across by the box' in t]
+    assert notes, [t for t in ports.logs if ' look (' in t]
+    assert abs(core._qr_size() - 0.06) < 0.003, core._qr_size()
+
+
+def test_docks_with_the_1920_px_sim_camera(tmp_path):
+    """Isaac renders the camera at 1920 x 1440 now (fx 1585): the same docking, the
+    pixel tolerances scaled (noise 6 px there = 2 px at 640)."""
+    for kind in ('rack', 'floor'):
+        if kind == 'rack':
+            box = T.box_on_rack('soriene')
+        else:
+            box = T.box_against_left_wall('emezon')
+            box.yaw = math.radians(15)
+        d = tmp_path / kind
+        d.mkdir()
+        core, ports = make(d, [box], hires=True)
+        ports.noise_px, ports.dropout = 6.0, 0.3
+        stop_off_center(core, ports, 0.06, 8.0)
+        T.run(core, ports)
+        assert core.done and box.state == 'dock', (kind, ports.logs[-15:])
+        first_pick_ok(ports, tol_deg=3.0)
 
 
 def test_no_qr_on_the_front_face_goes_to_walnut(tmp_path):

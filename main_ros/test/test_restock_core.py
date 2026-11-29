@@ -97,6 +97,9 @@ class SimPorts:
         self.drive_err = 0.0         # drives too
         self.pick_rule = 'gap'       # 'pick_back': its window and lateral / heading limits
         self.frame_hz = 0.0          # > 0: box_far frames at this rate (sim time) up to now
+        self.frame_wh = (640, 480)   # image size (the camera's cx, cy must match)
+        self.qr_side = 0.06          # m, the QR codes' black square
+        self.qr_noise_px = 0.0       # sd of the QR corners
         self.pick_report = []
         self.rng = np.random.default_rng(0)
         self.seed = 0
@@ -305,9 +308,10 @@ class SimPorts:
                         return None
                     us.append(cam.cx + cam.fx * po[0] / po[2])
                     vs.append(cam.cy + cam.fy * po[1] / po[2])
-        if max(us) < 0 or min(us) > 640 or max(vs) < 0 or min(vs) > 480:
+        W, H = self.frame_wh
+        if max(us) < 0 or min(us) > W or max(vs) < 0 or min(vs) > H:
             return None
-        return [max(min(us), 0), max(min(vs), 0), min(max(us), 640), min(max(vs), 480)]
+        return [max(min(us), 0), max(min(vs), 0), min(max(us), W), min(max(vs), H)]
 
     def _project(self, b):
         """Image box [x1, y1, x2, y2] of b's visible face, or None if not in view."""
@@ -327,9 +331,10 @@ class SimPorts:
                     return None
                 us.append(self.cam.cx + self.cam.fx * po[0] / po[2])
                 vs.append(self.cam.cy + self.cam.fy * po[1] / po[2])
-        if max(us) < 0 or min(us) > 640 or max(vs) < 0 or min(vs) > 480:
+        W, H = self.frame_wh
+        if max(us) < 0 or min(us) > W or max(vs) < 0 or min(vs) > H:
             return None
-        return [max(min(us), 0), max(min(vs), 0), min(max(us), 640), min(max(vs), 480)]
+        return [max(min(us), 0), max(min(vs), 0), min(max(us), W), min(max(vs), H)]
 
     def _outline(self, b):
         """The near model's outline of b: the hull of the corners of every face the
@@ -357,17 +362,18 @@ class SimPorts:
         if len(pts) < 4:
             return None
         hull = cv2.convexHull(np.float32(pts)).reshape(-1, 2)
-        hull[:, 0] = np.clip(hull[:, 0], 0, 639)
-        hull[:, 1] = np.clip(hull[:, 1], 0, 479)
+        hull[:, 0] = np.clip(hull[:, 0], 0, self.frame_wh[0] - 1)
+        hull[:, 1] = np.clip(hull[:, 1], 0, self.frame_wh[1] - 1)
         return hull.tolist()
 
-    def _qr_quad(self, b, side=0.06):
+    def _qr_quad(self, b, side=None):
         """Image corners of b's QR code (a square on its qr face) if that face is turned
         toward the camera (found, maybe not read), else None."""
         foot = G.BoxFootprint(b.x, b.y, b.yaw, self.spec)
         face = next((f for f in foot.faces() if f[0] == b.qr_face), None)
         if face is None or b.state == 'carried':
             return None
+        side = side or self.qr_side
         name, (fx, fy), normal = face
         view = math.atan2(self.pose[1] - fy, self.pose[0] - fx)
         if abs(wrap(view - normal)) > math.radians(70):
@@ -386,7 +392,7 @@ class SimPorts:
                 return None
             out.append([cam.cx + cam.fx * po[0] / po[2],
                         cam.cy + cam.fy * po[1] / po[2]])
-        if any(not (0 <= u <= 640 and 0 <= v <= 480) for u, v in out):
+        if any(not (0 <= u <= self.frame_wh[0] and 0 <= v <= self.frame_wh[1]) for u, v in out):
             return None
         return out
 
@@ -412,7 +418,8 @@ class SimPorts:
         if self.noise_px > 0:
             n = rng.normal(0.0, self.noise_px, 4) * (1.0, 1.5, 1.0, 1.5)
             x1, y1, x2, y2 = x1 + n[0], y1 + n[1], x2 + n[2], y2 + n[3]
-        return [max(x1, 0.0), max(y1, 0.0), min(x2, 640.0), min(y2, 480.0)]
+        return [max(x1, 0.0), max(y1, 0.0), min(x2, float(self.frame_wh[0])),
+                min(y2, float(self.frame_wh[1]))]
 
     def _stamps(self, since):
         if self.frame_hz > 0:              # a stream: every frame from `since` up to now
@@ -434,7 +441,7 @@ class SimPorts:
                     continue
                 vis = [(d, b, self._detector_box(bb, rng)) for d, b, bb in self._visible(3.5)]
                 d = {'found': bool(vis), 'stamp': t, 'box': vis[0][2] if vis else None,
-                     'all': [bb + [0.9] for _, _, bb in vis], 'frame': [640, 480]}
+                     'all': [bb + [0.9] for _, _, bb in vis], 'frame': list(self.frame_wh)}
                 if vis:
                     poly = self._outline(vis[0][1])
                     if poly is not None:
@@ -445,7 +452,7 @@ class SimPorts:
             vis = self._visible(3.5)
             alls = [bb + [0.9] for _, _, bb in vis]
             out = {'found': bool(vis), 'box': vis[0][2] if vis else None, 'all': alls,
-                   'frame': [640, 480]}
+                   'frame': list(self.frame_wh)}
             if vis and self.silhouette == 'cuboid':
                 poly = self._outline(vis[0][1])
                 if poly is not None:
@@ -458,12 +465,14 @@ class SimPorts:
             _, b, bb = vis[0]                         # like the model: the nearest one
             self._near = (b, bb)
             alls = [v[2] + [0.9] for v in vis]
-            out = {'found': True, 'box': bb, 'frame': [640, 480], 'all': alls}
+            out = {'found': True, 'box': bb, 'frame': list(self.frame_wh), 'all': alls}
             poly = self._outline(b)
             if poly is not None:
                 out['polygon'] = poly
             return [(t, dict(out, stamp=t)) for t in stamps]
         if stream == 'qr':
+            if self.frame_hz > 0:
+                stamps = self._stamps(since)
             vis = self._visible(0.9)
             codes = []
             if vis:
@@ -471,12 +480,26 @@ class SimPorts:
                 name, (fx, fy), normal = self._face(b)
                 view = math.atan2(self.pose[1] - fy, self.pose[0] - fx)
                 if name == b.qr_face and abs(wrap(view - normal)) < math.radians(55):
-                    cu, cv = (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2
-                    w, h = 0.25 * (bb[2] - bb[0]), 0.25 * (bb[3] - bb[1])
-                    codes.append({'text': b.company, 'corners': [[cu - w, cv - h], [cu + w, cv - h],
-                                                                 [cu + w, cv + h], [cu - w, cv + h]]})
+                    quad = self._qr_quad(b)
+                    if quad is None:
+                        cu, cv = (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2
+                        w, h = 0.25 * (bb[2] - bb[0]), 0.25 * (bb[3] - bb[1])
+                        quad = [[cu - w, cv - h], [cu + w, cv - h], [cu + w, cv + h],
+                                [cu - w, cv + h]]
+                    codes.append({'text': b.company, 'corners': quad})
             located = [q for q in (self._qr_quad(v[1]) for v in self._visible(1.5)) if q]
-            return [(t, {'stamp': t, 'codes': codes, 'located': located}) for t in stamps]
+            if not self.qr_noise_px:
+                return [(t, {'stamp': t, 'codes': codes, 'located': located}) for t in stamps]
+            out = []
+            for t in stamps:                        # each frame its own corner noise
+                rng = np.random.default_rng(int(round(1000 * t)) * 104729 + self.seed)
+
+                def jit(q):
+                    return [[u + rng.normal(0, self.qr_noise_px),
+                             v + rng.normal(0, self.qr_noise_px)] for u, v in q]
+                out.append((t, {'stamp': t, 'located': [jit(q) for q in located],
+                                'codes': [dict(c, corners=jit(c['corners'])) for c in codes]}))
+            return out
         if stream == 'logos':
             for c, d in self.world_docks.items():
                 if math.hypot(d.entrance[0] - self.pose[0], d.entrance[1] - self.pose[1]) < 0.1:

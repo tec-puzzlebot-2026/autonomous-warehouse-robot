@@ -168,6 +168,7 @@ class FaceFit:
     bottom_err: float = None        # (None: cut by the image, or not measured)
     height_ratio: float = None      # measured / predicted height in the image
     seen_h: float = 0.0             # the detection's height [px]
+    scale: float = 1.0              # px_scale of its image
 
     def vertical_error(self):
         """Mean absolute error [px] of the top and bottom edges (what was measurable)."""
@@ -181,10 +182,17 @@ def box_center(fit, depth):
             fit.y - 0.5 * depth * math.sin(fit.normal))
 
 
+def px_scale(frame_wh):
+    """Pixel thresholds here are written for a 640 px wide image: x this for others (a
+    1920 x 1440 sim camera sees everything 3 times as many pixels wide)."""
+    return max(float(frame_wh[0]) / 640.0, 0.25)
+
+
 def cut_sideways(bbox, frame_wh, margin=6.0):
     """True when the box touches the image's left or right edge (its width, center and
     place are then not the box's)."""
-    return float(bbox[0]) <= margin or float(bbox[2]) >= float(frame_wh[0]) - margin
+    m = margin * px_scale(frame_wh)
+    return float(bbox[0]) <= m or float(bbox[2]) >= float(frame_wh[0]) - m
 
 
 def initial_guess(cam, bbox, spec):
@@ -208,7 +216,9 @@ def fit_face(cam, bbox, frame_wh, spec, z_bottom, normal, guess=None, iters=15, 
     guess: a face position to start from (else from the box's width)."""
     x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
     h = float(frame_wh[1])
-    if cut_sideways(bbox, frame_wh) or x2 - x1 < 6.0:
+    k = px_scale(frame_wh)
+    tol_px *= k
+    if cut_sideways(bbox, frame_wh) or x2 - x1 < 6.0 * k:
         return None
     p = np.array(guess if guess is not None else initial_guess(cam, bbox, spec) or (0.5, 0.0),
                  dtype=float)
@@ -258,7 +268,7 @@ def fit_face(cam, bbox, frame_wh, spec, z_bottom, normal, guess=None, iters=15, 
     if top_err is not None and bottom_err is not None and s.v_max - s.v_min > 1.0:
         ratio = (y2 - y1) / (s.v_max - s.v_min)
     return FaceFit(float(p[0]), float(p[1]), float(normal), float(z_bottom),
-                   float(np.max(np.abs(r))), top_err, bottom_err, ratio, y2 - y1)
+                   float(np.max(np.abs(r))), top_err, bottom_err, ratio, y2 - y1, k)
 
 
 def choose_level(cam, bbox, frame_wh, spec, normal, level, guess=None, margin=0.5):
@@ -281,7 +291,7 @@ def choose_level(cam, bbox, frame_wh, spec, normal, level, guess=None, margin=0.
                is not None else 1e9)
     e_best, e_now = fits[best].vertical_error(), fits[level].vertical_error()
     if best != level and e_best is not None and e_now is not None and e_best < margin * e_now \
-            and e_now - e_best > 8.0:
+            and e_now - e_best > 8.0 * px_scale(frame_wh):
         return best, fits[best]
     return level, fits[level]
 
@@ -295,11 +305,11 @@ def plausible(fit, max_height_ratio=1.5, max_edge_px=25.0, max_edge_frac=0.3):
     r = fit.height_ratio
     if r is not None and not (1.0 / max_height_ratio) <= r <= max_height_ratio:
         return False
-    lim = max(max_edge_px, max_edge_frac * fit.seen_h)
+    lim = max(max_edge_px * fit.scale, max_edge_frac * fit.seen_h)
     return all(abs(v) <= lim for v in (fit.top_err, fit.bottom_err) if v is not None)
 
 
-def outline_face(cam, polygon, frame_wh, spec, z_bottom, step=3, tol=0.006):
+def outline_face(cam, polygon, frame_wh, spec, z_bottom, step=None, tol=0.006):
     """Outward normal (yaw, base_link) of the face whose bottom edge the detector's
     outline shows best, or None; and the edge's length [m].
 
@@ -313,6 +323,7 @@ def outline_face(cam, polygon, frame_wh, spec, z_bottom, step=3, tol=0.006):
     if pts.shape[0] < 3:
         return None, None
     w, h = int(frame_wh[0]), int(frame_wh[1])
+    step = step or max(int(round(3 * px_scale(frame_wh))), 1)
     mask = np.zeros((h, w), np.uint8)
     cv2.fillPoly(mask, [np.round(pts).astype(np.int32).reshape(-1, 1, 2)], 255)
     cols = np.nonzero(mask.any(axis=0))[0]
@@ -342,6 +353,39 @@ def outline_face(cam, polygon, frame_wh, spec, z_bottom, step=3, tol=0.006):
     if float(n @ c) > 0.0:                      # point back toward the camera
         n = -n
     return math.atan2(n[1], n[0]), length
+
+
+def qr_face(cam, quad, size):
+    """Where a square QR code of side `size` [m] seen as the image quad (4 corners, the
+    detector's order) is: (x, y, z, normal) in base_link (z: height of its center above
+    base_link; normal: yaw of its outward normal, or None when seen from above), or None.
+
+    The QR code sits in the middle of the box's front face, 1 mm off it: its center's
+    (x, y) is the face's center. Its corners are the sharpest points on the box (a
+    1920 px camera sees a 5 cm code 0.6 m away ~130 px wide), so with the right size its
+    distance is good to a few millimetres (OpenCV IPPE_SQUARE)."""
+    import cv2
+    pts = np.asarray(quad, dtype=np.float64).reshape(-1, 2)
+    if pts.shape[0] != 4 or size <= 0:
+        return None
+    h = 0.5 * float(size)
+    obj = np.array([[-h, h, 0.0], [h, h, 0.0], [h, -h, 0.0], [-h, -h, 0.0]])
+    K = np.array([[cam.fx, 0.0, cam.cx], [0.0, cam.fy, cam.cy], [0.0, 0.0, 1.0]])
+    try:
+        ok, rvec, tvec = cv2.solvePnP(obj, pts, K, None, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+    except cv2.error:
+        return None
+    tvec = np.asarray(tvec, dtype=float).ravel()
+    if not ok or tvec[2] <= 0.05:
+        return None
+    pb = cam.T @ np.array([tvec[0], tvec[1], tvec[2], 1.0])
+    R, _ = cv2.Rodrigues(rvec)
+    n = R[:, 2]
+    if float(n @ tvec) > 0.0:
+        n = -n
+    nb = cam.T[:3, :3] @ n
+    normal = math.atan2(nb[1], nb[0]) if math.hypot(nb[0], nb[1]) >= 0.3 else None
+    return float(pb[0]), float(pb[1]), float(pb[2]), normal
 
 
 # =============================================================================

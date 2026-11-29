@@ -68,7 +68,20 @@ restock:
   dock_look_gap: 0.55        # m, Sendero stops here (out of the box's costmap)
   dock_pre_gap: 0.30         # m, pre-pose: the whole box in view, QR read
   dock_handoff_gap: 0.12     # m, PickBox starts here (axle 0.30 m from the face)
-  dock_stream: box_far       # the ONE box detector used (box_target = the near model)
+  dock_stream: box_far       # the box detector that runs the whole time (far model)
+  # The ones a LOOK reads while the robot stands still: the far and the near model
+  # together (the near one is switched on only for the looks, ~1 s each).
+  dock_streams: [box_far, box_target]
+  # The QR code as a second source: when the detectors miss the box, its 4 corners put
+  # the face (sharp at the sim's 1920 px). qr_size_m = the side of the black square,
+  # edge to edge, WITHOUT a white border. Measure yours in Isaac: a wrong size is the
+  # same % error in distance. Each look that sees both box and code logs "QR code
+  # X cm across by the box's width" to check it. 0 = use that measurement instead.
+  qr_size_m: 0.054
+  dock_min_qr: 2             # QR sightings a look needs to place the face from them
+  dock_qr_spread_deg: 3.0    # the QR plane gives the face's direction only when its
+                             # sightings agree this well (also over the rack axis, like
+                             # the outline: a box turned on the floor next to a wall)
   dock_look_s: 1.0           # s of frames per look (sim time), after look_settle_s
   dock_look_max_s: 3.0       # a look with too few frames goes on this long
   dock_min_frames: 3

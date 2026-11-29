@@ -75,7 +75,10 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
     found = []
     # Each detector, at the given scale, then contrast-equalized, then enlarged (a
     # small code's modules are only 2-3 px wide: twice the size decodes much better).
-    scales = [upscale] + ([upscale * retry_upscale] if retry_upscale > 1.0 else [])
+    # (not for a big image: a 1920 px frame is already sharp enough, and twice that is
+    # 11 megapixels per try)
+    big = frame.shape[1] * upscale >= 1200
+    scales = [upscale] + ([upscale * retry_upscale] if retry_upscale > 1.0 and not big else [])
     for img0 in images:
         for scale in scales:
             gray = img0 if scale == 1.0 else cv2.resize(

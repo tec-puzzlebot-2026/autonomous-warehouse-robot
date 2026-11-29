@@ -36,6 +36,11 @@ DEFAULTS = {
     "net": [320, 192],
     "min_size_px": 100,
     "conf": 0.35,
+    # Detections from low_conf up to conf are not boxes, but are listed apart as weak
+    # ones (with the colour-gated ones): a node that already tracks a box where one of
+    # them is can still use it (the restock docking does), and the log shows how close
+    # the model came (best_conf).
+    "low_conf": 0.30,
     "nms_iou": 0.5,
     "max_det": 10,
     "sticky": 0.8,
@@ -97,7 +102,11 @@ def preprocess(frame, s, fp16=False):
     ch, cw = crop.shape[:2]
     r = min(nw / cw, nh / ch)
     rw, rh = int(round(cw * r)), int(round(ch * r))
-    img = cv2.resize(crop, (rw, rh), interpolation=cv2.INTER_LINEAR) if (rw, rh) != (cw, ch) else crop
+    # Shrinking (a 1920 x 1440 camera into a 640 net): INTER_AREA averages the pixels;
+    # INTER_LINEAR samples only 2 x 2 of every 3 x 3, which aliases the stripes and the
+    # QR code into an image the network was never trained on.
+    interp = cv2.INTER_AREA if r < 1.0 else cv2.INTER_LINEAR
+    img = cv2.resize(crop, (rw, rh), interpolation=interp) if (rw, rh) != (cw, ch) else crop
     px, py = (nw - rw) / 2.0, (nh - rh) / 2.0
     if rw != nw or rh != nh:
         top, left = int(round(py - 0.1)), int(round(px - 0.1))
@@ -134,14 +143,15 @@ def decode(out0, nc, s, meta):
     scores = p[:, 4:4 + nc]
     cls = scores.argmax(1)
     conf = scores[np.arange(len(p)), cls]
-    keep = conf >= s["conf"]
+    floor = conf_floor(s)
+    keep = conf >= floor
     p, cls, conf = p[keep], cls[keep], conf[keep]
     if not len(p):
         return []
     xywh = p[:, :4]
     xyxy = np.concatenate([xywh[:, :2] - xywh[:, 2:] / 2, xywh[:, :2] + xywh[:, 2:] / 2], 1)
     tlwh = np.concatenate([xyxy[:, :2], xywh[:, 2:]], 1)
-    idx = cv2.dnn.NMSBoxes(tlwh.tolist(), conf.tolist(), float(s["conf"]), float(s["nms_iou"]))
+    idx = cv2.dnn.NMSBoxes(tlwh.tolist(), conf.tolist(), float(floor), float(s["nms_iou"]))
     idx = np.array(idx, dtype=int).reshape(-1)[: int(s["max_det"])]
     if not len(idx):
         return []
@@ -151,6 +161,11 @@ def decode(out0, nc, s, meta):
         dets.append({"cls": int(cls[i]), "conf": float(conf[i]), "box": frame_xyxy[k].tolist(),
                      "net_box": xyxy[i].tolist(), "coef": p[i, 4 + nc:]})
     return dets
+
+
+def conf_floor(s):
+    """Lowest confidence decoded: low_conf (weak ones), never above conf."""
+    return min(float(s["conf"]), float(s.get("low_conf", s["conf"])))
 
 
 def box_size(b):
@@ -388,20 +403,26 @@ class NearBoxDetector:
         self._weak_dets = []
         self.weak_target = None
         best = max((float(d["conf"]) for d in dets), default=0.0)
+        low = [d for d in dets if float(d["conf"]) < float(self.s["conf"])]
         dets = [d for d in dets if float(d["conf"]) >= float(self.s["conf"])]
         n1 = len(dets)
         need = float(self.s.get("min_color_fraction", 0.0))
+        fr = []
         if need > 0:
             fr = [(d, color_fraction(frame, d["box"], self.s["hsv_lower"], self.s["hsv_upper"]))
                   for d in dets]
             dets = [d for d, f in fr if f >= need]
-            # confident but not carton-coloured enough (shade, a slant): not reported as
-            # boxes, but listed apart, so a node already tracking a box can still use
-            # one in the right place
-            self.weak_boxes = [[round(float(v), 1) for v in d["box"]]
-                               + [round(float(d["conf"]), 3), round(float(f), 3)]
-                               for d, f in fr if f < need][:5]
-            self._weak_dets = [d for d, f in fr if f < need]
+        # confident but not carton-coloured enough (shade, a slant, a big QR code on the
+        # face), or not confident enough: not reported as boxes, but listed apart, so a
+        # node already tracking a box can still use one in the right place
+        weak = [(d, f) for d, f in fr if f < need]
+        weak += [(d, color_fraction(frame, d["box"], self.s["hsv_lower"], self.s["hsv_upper"]))
+                 for d in low]
+        weak.sort(key=lambda df: -float(df[0]["conf"]))
+        self.weak_boxes = [[round(float(v), 1) for v in d["box"]]
+                           + [round(float(d["conf"]), 3), round(float(f), 3)]
+                           for d, f in weak][:5]
+        self._weak_dets = [d for d, _ in weak]
         dropped = {"raw": n0, "low_conf": n0 - n1, "colour": n1 - len(dets),
                    "best_conf": round(best, 3)}
         if need > 0 and fr and not dets:
@@ -422,7 +443,7 @@ class NearBoxDetector:
         x0, y0, x1, y1 = roi_for_frame(self.s, W, H)
         crop = frame[y0:y1, x0:x1]
         nw, nh = self.s["net"]
-        r = self.be.model.predict(crop, imgsz=(nh, nw), conf=self.s["conf"], iou=self.s["nms_iou"],
+        r = self.be.model.predict(crop, imgsz=(nh, nw), conf=conf_floor(self.s), iou=self.s["nms_iou"],
                                   agnostic_nms=True, max_det=int(self.s["max_det"]), verbose=False)[0]
         t2 = time.perf_counter()
         boxes = r.boxes.xyxy.cpu().numpy() + [x0, y0, x0, y0]
