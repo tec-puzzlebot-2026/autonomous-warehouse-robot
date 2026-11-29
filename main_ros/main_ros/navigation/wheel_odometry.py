@@ -6,6 +6,12 @@ Two inputs (parameter "input"):
   encoders      PuzzleBot: wheel angular velocities [rad/s] from the Hackerboard on
                 /VelocityEncL and /VelocityEncR (std_msgs/Float32), integrated here
 Publishes /wheel/odom and TF odom -> base_link.
+
+Wheel radii and wheelbase (parameter "motion_model"):
+  ""            the wheel_radius / wheel_separation parameters (the simulation)
+  "calibrated"  navigation/calibration/motion/motion_model.yaml (motion_config: the
+                calibration of the real robot: one radius per wheel, the wheelbase,
+                and the noise that fills the odometry covariance); a path = that file
 """
 import math
 import time
@@ -20,6 +26,8 @@ from std_msgs.msg import Float32
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import TransformBroadcaster
+
+import numpy as np
 
 
 def normalize_angle(angle):
@@ -53,6 +61,8 @@ class WheelOdometry(Node):
         # Publish /wheel/odom and TF at most this often (0 = every encoder message).
         # Every TF listener processes each TF message: on the Jetson keep it low.
         self.declare_parameter("publish_rate_hz", 0.0)
+        # "" = the two parameters above; "calibrated" = motion_model.yaml; or a path
+        self.declare_parameter("motion_model", "")
 
         self.radius = float(
             self.get_parameter("wheel_radius").value
@@ -61,6 +71,24 @@ class WheelOdometry(Node):
         self.separation = float(
             self.get_parameter("wheel_separation").value
         )
+
+        # one radius per wheel (the same unless a motion model gives two)
+        self.r_left = self.r_right = self.radius
+        self.mm, self.mm_source = None, ""
+        mm_param = str(self.get_parameter("motion_model").value or "").strip()
+        if mm_param:
+            from main_ros.navigation.motion_config import motion_model_path
+            from main_ros.navigation.motion_model import MotionModel
+            path = motion_model_path(None if mm_param == "calibrated" else mm_param)
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"motion_model {mm_param}: no {path} (run the motion calibration, "
+                    "or leave motion_model empty to use wheel_radius / wheel_separation)")
+            self.mm, self.mm_source = MotionModel.load(path), str(path)
+            self.r_right, self.r_left = self.mm.r_right, self.mm.r_left
+            self.radius, self.separation = self.mm.r, self.mm.L
+        # pose covariance, grown with the motion model's noise (when there is one)
+        self.P = np.zeros((3, 3))
 
         self.left_joint = self.get_parameter("left_joint").value
         self.right_joint = self.get_parameter("right_joint").value
@@ -142,12 +170,19 @@ class WheelOdometry(Node):
             else None
         )
 
-        self.get_logger().info(
-            f"Wheel odometry started: "
-            f"r={self.radius} m, "
-            f"track={self.separation} m, "
-            f"input={self.input}"
-        )
+        if self.mm is not None:
+            self.get_logger().info(
+                f"Wheel odometry started: calibrated {self.mm_source}: "
+                f"r_right={self.r_right:.5f} m, r_left={self.r_left:.5f} m, "
+                f"wheelbase={self.separation:.5f} m, noise {self.mm.noise_model}, "
+                f"input={self.input}")
+        else:
+            self.get_logger().info(
+                f"Wheel odometry started: "
+                f"r={self.radius} m, "
+                f"track={self.separation} m, "
+                f"input={self.input}"
+            )
 
     # ==============================================
     # ENCODER VELOCITIES (real robot)
@@ -284,13 +319,13 @@ class WheelOdometry(Node):
         # ==========================================
 
         dl = (
-            self.radius
+            self.r_left
             * self.left_sign
             * dleft
         )
 
         dr = (
-            self.radius
+            self.r_right
             * self.right_sign
             * dright
         )
@@ -319,6 +354,10 @@ class WheelOdometry(Node):
         self.y += (
             ds * math.sin(mid_heading)
         )
+
+        if self.mm is not None:
+            self.grow_covariance(mid_heading, ds, dright * self.right_sign,
+                                 dleft * self.left_sign, dt)
 
         self.theta = normalize_angle(
             self.theta + dtheta
@@ -354,6 +393,14 @@ class WheelOdometry(Node):
 
             self.last_log_time = time.monotonic()
 
+    def grow_covariance(self, heading, ds, dright, dleft, dt):
+        """P = F P F' + Q of the step, Q from the motion model (motion_model.py)."""
+        F = np.array([[1.0, 0.0, -ds * math.sin(heading)],
+                      [0.0, 1.0, ds * math.cos(heading)],
+                      [0.0, 0.0, 1.0]])
+        Q = self.mm.Q((self.x, self.y, heading), dright / dt, dleft / dt, dt)
+        self.P = F @ self.P @ F.T + Q
+
     # ==============================================
     # PUBLISH ODOMETRY AND TF
     # ==============================================
@@ -387,13 +434,18 @@ class WheelOdometry(Node):
         odom.twist.twist.linear.x = v
         odom.twist.twist.angular.z = w
 
-        # Placeholder covariances.
-        # These must eventually be calibrated.
+        if self.mm is not None:
+            # x, y, yaw of the pose from the calibrated noise (grows with the distance)
+            for a, i in enumerate((0, 1, 5)):
+                for b, j in enumerate((0, 1, 5)):
+                    odom.pose.covariance[6 * i + j] = float(self.P[a, b])
+        else:
+            # Placeholder covariances (no motion model).
+            for i in (0, 7):
+                odom.pose.covariance[i] = 0.01
+            odom.pose.covariance[35] = 0.02
         for i in (0, 7):
-            odom.pose.covariance[i] = 0.01
             odom.twist.covariance[i] = 0.04
-
-        odom.pose.covariance[35] = 0.02
         odom.twist.covariance[35] = 0.04
 
         for i in (14, 21, 28):

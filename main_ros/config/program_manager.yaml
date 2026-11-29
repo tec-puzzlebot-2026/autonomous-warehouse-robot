@@ -43,6 +43,7 @@ modes:
       # The forklift PuzzleBot (simulation/assets/forklift/puzzlebot_forklift.usdc):
       # wheels 0.05 m, 0.17 m apart (the drive graph's Differential Controller too).
       odom_args: "-p wheel_radius:=0.05 -p wheel_separation:=0.17"
+      odom_source: wheels                   # the sim always runs on its wheels
       urdf_file: puzzlebot_forklift.urdf    # its LiDAR, camera and IR frames
       # PickBox / SetDownBox: the bridge runs control_forklift's pick_back on sim_forklift.
       forklift_cmd: "ros2 run main_ros forklift_bridge --ros-args -p use_sim_time:=true -p pick_config:=pick_sim.json -p base_cmd_topic:=/cmd_vel"
@@ -70,8 +71,12 @@ modes:
       urdf_file: puzzlebot_real.urdf
       # PickBox / SetDownBox: the placeholder until the real Tang + pick config are set up.
       forklift_cmd: "ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:=false"
-      # Hackerboard encoders (rad/s); wheel radius and track from the board config
-      odom_args: "-p input:=encoders -p wheel_radius:=0.0505 -p wheel_separation:=0.183 -p publish_rate_hz:=20.0"
+      # Odometry: wheels = the Hackerboard encoders (rad/s) with Chris's calibration
+      # (navigation/calibration/motion/motion_model.yaml: a radius per wheel, the
+      # wheelbase, the noise); laser = rf2o LiDAR scan matching, the backup. Also at
+      # launch: odom_source:=laser.
+      odom_source: wheels
+      odom_args: "-p input:=encoders -p motion_model:=calibrated -p publish_rate_hz:=20.0"
       # The Jetson: one frontier decision takes ~1.4 s, so do not ask for 5 per second.
       frontera_args: "-p decision_rate_hz:=1.0"
       # The Jetson: publish the map every 2 s instead of every 1 s (next knob if
@@ -211,16 +216,16 @@ steps:
     timeout_s: 20
     hint: "Install robot_state_publisher in the image: ros-jazzy-robot-state-publisher (real robot: ros-humble-robot-state-publisher)."
 
-  # Wheel odometry: the simulation only for now. On the real robot the encoder
-  # odometry is being fixed; laser_odometry (below) replaces it until then. To go
-  # back to the wheels: modes: [sim, real] here, and remove laser_odometry.
+  # Wheel odometry: the sim's wheel joints, the real robot's encoders (calibrated).
+  # Only one of wheel_odometry / laser_odometry runs: odom_source (placeholders).
   - name: wheel_odometry
-    modes: [sim]
+    when: {odom_source: wheels}
     with_previous: true
     cmd: "ros2 run main_ros wheel_odometry --ros-args -p use_sim_time:={use_sim_time} {odom_args}"
     ready:
       - message: /wheel/odom
     timeout_s: 30
+    hint: "Real robot: /VelocityEncL and /VelocityEncR from the Hackerboard (micro-ROS agent up?), and navigation/calibration/motion/motion_model.yaml. Backup: odom_source:=laser (rf2o)."
 
   # Between the LiDAR and everything that reads it: hides a carried box (Phase 2);
   # passes the scan through unchanged otherwise. SLAM and Sendero read /scan_nav.
@@ -231,12 +236,13 @@ steps:
       - message: /scan_nav
     timeout_s: 30
 
-  # Real robot: odometry from LiDAR scan matching (rf2o_laser_odometry, built from
-  # source in ~/te3003b_ws/src). It publishes /wheel/odom and TF odom -> base_link,
-  # exactly like wheel_odometry, so SLAM and Sendero use it unchanged.
-  # Settings: config/rf2o_puzzlebot.yaml.
+  # Real robot, backup (odom_source: laser): odometry from LiDAR scan matching
+  # (rf2o_laser_odometry, built from source in ~/te3003b_ws/src). It publishes
+  # /wheel/odom and TF odom -> base_link, exactly like wheel_odometry, so SLAM and
+  # Sendero use it unchanged. Settings: config/rf2o_puzzlebot.yaml.
   - name: laser_odometry
     modes: [real]
+    when: {odom_source: laser}
     cmd: "ros2 run rf2o_laser_odometry rf2o_laser_odometry_node --ros-args --params-file {config_dir}/rf2o_puzzlebot.yaml"
     ready:
       - message: /wheel/odom

@@ -19,6 +19,7 @@ One run, four stages; after each one the monitor waits for a key (S next, K skip
     map:=restock                     the newest saved map that has a drop zone
     start_pose:=origin | x,y,yaw     with map:=, the robot's pose is sent for you
     restock_only:=true               with map:=, straight on to stages 3 and 4
+    odom_source:=laser               real robot: rf2o LiDAR odometry instead of the wheels
     deliver_only:=<company>          restock_only, but the run starts as if a box of that
                                      company were on the forks: lift up, straight to delivery
 
@@ -64,6 +65,8 @@ def generate_launch_description():
                                            value_type=bool),
             'deliver_only': ParameterValue(LaunchConfiguration('deliver_only'),
                                            value_type=str),
+            'odom_source': ParameterValue(LaunchConfiguration('odom_source'),
+                                          value_type=str),
         }],
         # Give the Program Manager time to halt the robot and close every
         # script after Ctrl+C before launch escalates to SIGTERM / SIGKILL.
@@ -90,6 +93,9 @@ def generate_launch_description():
                               description='with map:=, debug the delivery: start as if a '
                                           'box of this company (soriene, emezon, walnut) '
                                           'were on the forks'),
+        DeclareLaunchArgument('odom_source', default_value='',
+                              description='wheels (calibrated encoders) or laser (rf2o, '
+                              'real robot backup); empty = program_manager.yaml'),
         manager,
         # The Program Manager closed (after X, or it crashed): end the launch.
         RegisterEventHandler(OnProcessExit(

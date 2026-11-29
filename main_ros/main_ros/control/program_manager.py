@@ -176,6 +176,9 @@ class ProgramManager(Node):
         deliver_only = str(self.declare_parameter('deliver_only', '').value or ''
                            ).strip().lower()
         restock_only = restock_only or bool(deliver_only)
+        # wheels | laser: overrides the mode's odom_source (program_manager.yaml)
+        odom_source = str(self.declare_parameter('odom_source', '').value or ''
+                          ).strip().lower()
         if self.mode not in ('sim', 'real'):
             raise ValueError(f'mode must be "sim" or "real", got "{self.mode}"')
         self.config_dir = os.path.dirname(cfg_file) if cfg_file else find_config_dir()
@@ -199,6 +202,10 @@ class ProgramManager(Node):
             if key.endswith('_model') and not os.path.isabs(value):
                 value = os.path.join(self.placeholders['models_dir'], value)
             self.placeholders[key] = value
+        if odom_source:
+            if odom_source not in ('wheels', 'laser'):
+                raise ValueError(f'odom_source must be "wheels" or "laser", got "{odom_source}"')
+            self.placeholders['odom_source'] = odom_source
         restock_file = os.path.join(self.config_dir, 'restock.yaml')
         self.restock_cfg = {}
         if os.path.isfile(restock_file):
@@ -314,6 +321,10 @@ class ProgramManager(Node):
         steps = []
         for raw in self.cfg['steps']:
             if self.mode not in raw.get('modes', ['sim', 'real']):
+                continue
+            # when: {placeholder: value, ...}: only then (odom_source: wheels | laser)
+            when = raw.get('when') or {}
+            if any(str(self.placeholders.get(k, '')) != str(v) for k, v in when.items()):
                 continue
             cmd = str(raw.get('cmd', '') or '').strip()
             try:
