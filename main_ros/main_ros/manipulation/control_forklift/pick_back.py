@@ -72,6 +72,11 @@ class PhysicalPickBack(Node):
         self.last_forward = None
         self.lift_goal = None
         self.lift_sent_at = 0.
+        # Arrival order of the messages: "after the lift command" is decided by order, not
+        # by clock. On the simulation clock a reply can carry the very same time as the
+        # command (the sim lift answers inside the same physics step).
+        self.seq, self.arrival_seq, self.lift_sent_seq = 0, {}, 0
+        self.last_ir1_seq = 0
         self.lift_ack = False
         self.settle_started = None
         self.retreat_start = None
@@ -121,7 +126,9 @@ class PhysicalPickBack(Node):
     def receive(self, key, msg):
         now = self._now()
         self.samples[key], self.arrivals[key] = msg, now
-        if key == "lift_state" and self.lift_goal is not None and now > self.lift_sent_at:
+        self.seq += 1
+        self.arrival_seq[key] = self.seq
+        if key == "lift_state" and self.lift_goal is not None and self.seq > self.lift_sent_seq:
             if msg.data.startswith("GOAL_SENT "):
                 self.lift_ack = msg.data.split()[1] == f"{self.lift_goal:.2f}"
             if msg.data.startswith(("FAULT", "GOAL_NOT_REACHED")) and not self.finished:
@@ -196,13 +203,15 @@ class PhysicalPickBack(Node):
             raise ValueError("Meta de elevador fuera de carrera")
         self.lift_goal, self.lift_ack = height_mm, False
         self.lift_sent_at = self._now()
+        self.lift_sent_seq = self.seq
         self.lift.publish(Float64(data=float(height_mm)))
 
     def lift_arrived(self):
         state, height = self.fresh("lift_state", .8), self.fresh("height", .8)
         return (self.lift_ack and state is not None and state.data == "ARRIVED" and
-                self.arrivals["lift_state"] > self.lift_sent_at and height is not None and
-                self.arrivals["height"] > self.lift_sent_at and math.isfinite(height.data) and
+                self.arrival_seq.get("lift_state", 0) > self.lift_sent_seq and
+                height is not None and self.arrival_seq.get("height", 0) > self.lift_sent_seq and
+                math.isfinite(height.data) and
                 abs(height.data-self.lift_goal) <= self.cfg.lift_tolerance_mm)
 
     def settled(self, condition, seconds):
@@ -348,9 +357,9 @@ class PhysicalPickBack(Node):
                     self.abort("LiDAR indica que la caja quedó fija")
             return
         value = self.ir1_mm()
-        if value is None or self.arrivals["ir1"] <= self.last_carry_sample:
+        if value is None or self.arrival_seq.get("ir1", 0) <= self.last_ir1_seq:
             return
-        self.last_carry_sample = self.arrivals["ir1"]
+        self.last_ir1_seq = self.arrival_seq.get("ir1", 0)
         if self.carry_reference_mm is None:
             self.carry_reference_mm, self.carry_reference_backed = value, backed
             return
@@ -482,7 +491,7 @@ class PhysicalPickBack(Node):
             if forward > self.target_forward+.01:
                 self.abort("sobrepasó la cara estimada de la caja")
                 return
-            self.drive_command(min(self.cfg.max_drive_speed_mps, max(.018, 1.4*remaining)), straight)
+            self.drive_command(min(self.cfg.max_drive_speed_mps, max(self.cfg.min_drive_speed_mps, 1.4*remaining)), straight)
         elif self.phase == "deteniendo":
             self.drive_command()
             if self.settled(abs(speed) <= .008, .3):

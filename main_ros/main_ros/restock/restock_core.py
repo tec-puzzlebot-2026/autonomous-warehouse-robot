@@ -615,10 +615,17 @@ class RestockCore:
         for v in VISION:
             self.p.enable(v, False)
 
+    # Phases in which the robot is searching for boxes: with boxes_always_on the far
+    # detector runs through all of them (a box seen while driving stops the patrol).
+    # Everywhere else (Sendero driving to a chosen box, the moves onto the face, rolling
+    # in, the pick, the delivery) every model is off unless a phase asks for one.
+    SEARCH_PHASES = ('PATROL_GO', 'PATROL_LOOK')
+
     def _vision(self, *on, quiet=False):
-        """Switch the detectors: only `on` run. quiet: none at all, not even the
-        always-on far detector (the Sendero leg to a chosen box)."""
-        if self.s.boxes_always_on and self.world is not None and not quiet:
+        """Switch the detectors: only `on` run, plus the far detector while searching
+        (boxes_always_on). quiet: not even that."""
+        if self.s.boxes_always_on and self.world is not None and not quiet and \
+                self.phase in self.SEARCH_PHASES:
             on = tuple(on) + ('box_far',)
         for v in VISION:
             self.p.enable(v, v in on)
@@ -1190,9 +1197,10 @@ class RestockCore:
                 # on the map axis nearest to that direction. Sendero then stops right in
                 # front of it, not at a slant from where a neighbour looks more frontal.
                 box.yaw = wrap(round(box.yaw / (math.pi / 2)) * (math.pi / 2))
-        # The detector keeps running on the way (warm, frames ready at the stop); what it
-        # sees while Sendero drives is not used.
-        self._vision(st.dock_stream, quiet=st.approach_vision_off)
+        # Every model is off while Sendero drives to the box: the first look at the stop
+        # (BOX_LOOK) switches on what it needs, and the box is told from its neighbours by
+        # where it was spotted (_spot_gate), not by tracking it on the way.
+        self._vision()
         pose = self.p.slam_pose()
         far = True
         if pose is not None:
@@ -2028,7 +2036,7 @@ class RestockCore:
     def _enter_BOX_MOVE(self, a_goal):
         box = self.box
         self.dock['moves'] += 1
-        self._vision(self.s.dock_stream)            # the near model only runs in looks
+        self._vision()                              # the models only run in the looks
         odom = self._odom()
         px, py, heading = BD.pose_on_line(self.dock['line'], a_goal)
         a, e, psi = BD.line_coords(odom, self.dock['line'])
@@ -2066,7 +2074,7 @@ class RestockCore:
 
     def _enter_BOX_ROLL(self, a_goal, then='pick'):
         st = self.s
-        self._vision(st.dock_stream)                # the near model only runs in looks
+        self._vision()                              # the models only run in the looks
         odom = self._odom()
         a, _, _ = BD.line_coords(odom, self.dock['line'])
         if a < a_goal - 0.005 and then == 'pick':

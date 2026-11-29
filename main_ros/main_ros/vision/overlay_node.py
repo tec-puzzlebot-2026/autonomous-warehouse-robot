@@ -9,7 +9,8 @@ one Image panel shows what the robot is looking at and what each model found.
   company logo   magenta box, "walnut 0.88"
   far boxes      yellow boxes (every box the far detector sees), the chosen one thicker
   near box       cyan outline (segmentation polygon), "box_drinks 0.91"
-  QR code        blue outline, its text ("WALNUT-02")
+  QR code        blue outline, its text ("WALNUT-02"); a code found but not read:
+                 thin blue outline, "QR (not read)"
 
 A detection is drawn while it is fresh (max_age_s of wall time); the corner legend
 says which detector is running (a detector switched off draws nothing).
@@ -163,11 +164,24 @@ class VisionOverlay(Node):
         qr = self.fresh('qr')
         if qr is not None:
             on.append('QR')
+            read = []
             for c in qr.get('codes', []):
                 if c.get('corners'):
                     poly(img, c['corners'], BLUE, 2)
                     x, y = np.asarray(c['corners'], dtype=float).min(axis=0)
                     label(img, str(c.get('raw') or c.get('text')), (x, y - 4), BLUE)
+                    read.append(np.asarray(c['corners'], dtype=float).mean(axis=0))
+            # codes found but not read: the docking still measures the box face by their
+            # corners, so show them too (thin, "QR (not read)")
+            for quad in qr.get('located', []) or []:
+                if not quad or len(quad) != 4:
+                    continue
+                q = np.asarray(quad, dtype=float)
+                if any(np.hypot(*(q.mean(axis=0) - r)) < 6.0 for r in read):
+                    continue
+                poly(img, quad, BLUE, 1)
+                x, y = q.min(axis=0)
+                label(img, 'QR (not read)', (x, y - 4), BLUE)
         aruco = self.fresh('aruco')
         if aruco is not None:
             for d in aruco:

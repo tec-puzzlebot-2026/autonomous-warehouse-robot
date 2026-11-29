@@ -55,6 +55,9 @@ class PickConfig:
     lift_tolerance_mm: float = 3.0
     check_ir_during_insertion: bool = True
     min_reverse_speed_mps: float = .020
+    # slowest forward command while inserting: the simulated base does not move below
+    # about 0.04 m/s, so the sim config raises it (the real base creeps at 0.018)
+    min_drive_speed_mps: float = .018
 
     @classmethod
     def load(cls, path):
@@ -95,6 +98,8 @@ class PickConfig:
             raise ValueError("Ventana de toma inválida")
         if not 0 < self.min_reverse_speed_mps <= self.max_reverse_speed_mps:
             raise ValueError("Velocidad mínima de retroceso inválida")
+        if not 0 < self.min_drive_speed_mps <= self.max_drive_speed_mps:
+            raise ValueError("Velocidad mínima de avance inválida")
         if max(self.max_drive_speed_mps, self.max_reverse_speed_mps) > .10:
             raise ValueError("Velocidad máxima de prueba: 0.10 m/s")
         if not 0 < self.insertion_depth_m < .25 or not 0 < self.lift_travel_mm <= 60:

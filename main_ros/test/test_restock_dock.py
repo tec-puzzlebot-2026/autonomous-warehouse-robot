@@ -299,30 +299,21 @@ def test_pause_while_rolling_in_resumes_with_a_fresh_look(tmp_path):
     assert core.done and box.state == 'dock', ports.logs[-15:]
 
 
-def test_the_far_model_runs_the_whole_time_the_near_one_only_in_looks(tmp_path):
-    """The far model keeps running while Sendero drives to the box (warm and with frames
-    at the stop); the near model joins only while the robot stands still for a look."""
+def test_models_run_only_while_searching_and_in_the_looks(tmp_path):
+    """The far model runs while the robot searches (patrol legs and looks); both models
+    run in the docking looks; every model is off while Sendero drives to the box, during
+    the moves onto the face, the roll in, the pick and the delivery."""
     box = T.box_on_rack('soriene')
     core, ports = make(tmp_path, [box])
-    plain_nav, plain_enable = ports.navigate, ports.enable
-    seen, near_on = [], []
-
-    def navigate(pose, profile):
-        if core.phase == 'APPROACH':
-            seen.append(dict(ports.enabled))
-        return plain_nav(pose, profile)
-
-    def enable(stream, on):
-        if stream == 'box_target' and on:
-            near_on.append(core.phase)
-        return plain_enable(stream, on)
-    ports.navigate, ports.enable = navigate, enable
-    phase_on = []
-    T.run(core, ports, stop_when=lambda: phase_on.append(
-        (core.phase, ports.enabled.get('box_target'))) and False)
-    assert seen and all(s.get('box_far') and not s.get('box_target') for s in seen), seen
-    assert near_on and all(p == 'BOX_LOOK' for p in near_on), near_on
-    assert not any(on for p, on in phase_on if p in ('APPROACH', 'BOX_ROLL', 'BOX_MOVE'))
+    on_in = []
+    T.run(core, ports, stop_when=lambda: on_in.append(
+        (core.phase, ports.enabled.get('box_far'), ports.enabled.get('box_target'))) and False)
+    quiet = ('APPROACH', 'BOX_MOVE', 'BOX_ROLL', 'PICK', 'POST_PICK')
+    assert not any(far or near for p, far, near in on_in if p in quiet), \
+        sorted({p for p, far, near in on_in if (far or near) and p in quiet})
+    assert any(far for p, far, _ in on_in if p == 'PATROL_GO')
+    assert any(far and near for p, far, near in on_in if p == 'BOX_LOOK')
+    assert not any(near for p, _, near in on_in if p != 'BOX_LOOK')
     assert core.done and box.state == 'dock'
 
 
