@@ -1,10 +1,16 @@
 """
 sim_ir_sensors.py — the forklift's two IR distance sensors in the Isaac warehouse sim
 ====================================================================================
-Run once in Isaac Sim's Script Editor (Window > Script Editor), with the warehouse stage
-open, before pressing Play (or while it plays). It publishes what forklift_operate
-publishes on the robot, so pick_back's IR carry check (carry_sensor "ir_cover") works the
-same in the simulation:
+Started with Isaac Sim (permanent): add  --exec <path to this file>  to the command that
+starts Isaac, e.g.
+
+    ./isaac-sim.sh --exec <repo>/main_ros/main_ros/simulation/scripts/sim_ir_sensors.py
+
+It waits until a stage with the robot is open and starts publishing on Play (and finds
+the robot again when another stage is opened). By hand instead: run it once in the
+Script Editor (Window > Script Editor). It publishes what forklift_operate publishes on
+the robot, so pick_back's IR carry check (carry_sensor "ir_cover") works the same in the
+simulation:
 
   forklift/ir1_state, forklift/ir2_state            std_msgs/String
       OK (12..80 cm), MENOR_12_CM (closer: the box on the forks covers it), MAYOR_RANGO
@@ -44,10 +50,12 @@ except ImportError as exc:          # the ROS 2 bridge extension is not enabled
 
 
 def _find_base(stage):
+    if stage is None:
+        return None
     for prim in stage.Traverse():
         if prim.GetName() == BASE_LINK_NAME:
             return prim
-    raise RuntimeError(f'sim_ir_sensors: no prim named {BASE_LINK_NAME} in the stage')
+    return None
 
 
 def _robot_root(base):
@@ -59,16 +67,8 @@ def _robot_root(base):
 
 class SimIR:
     def __init__(self):
-        stage = omni.usd.get_context().get_stage()
-        self.base = _find_base(stage)
-        self.own = str(_robot_root(self.base).GetPath()) + '/'
+        self.base, self.own, self.view = None, '', None
         self.query = omni.physx.get_physx_scene_query_interface()
-        self.view = None
-        try:
-            from isaacsim.core.prims import XFormPrim
-            self.view = XFormPrim(str(self.base.GetPath()))
-        except Exception:            # noqa: BLE001 - older Isaac: USD transforms
-            self.view = None
         if not rclpy.ok():
             rclpy.init()
         self.node = rclpy.create_node('sim_ir_sensors')
@@ -77,9 +77,28 @@ class SimIR:
                      for n in SENSORS}
         self.acc = 0.0
         self.sub = omni.physx.get_physx_interface().subscribe_physics_step_events(self.step)
-        carb.log_info(f'sim_ir_sensors: {len(SENSORS)} IR sensors on {self.base.GetPath()}')
-        print(f'sim_ir_sensors: publishing forklift/ir1..2 from {self.base.GetPath()} '
+        if not self._attach():
+            print('sim_ir_sensors: waiting for a stage with the robot (starts on Play)')
+
+    def _attach(self):
+        """Find the robot in the stage that is open now (again after a new stage was
+        opened): True when found."""
+        base = _find_base(omni.usd.get_context().get_stage())
+        if base is None:
+            self.base = None
+            return False
+        self.base = base
+        self.own = str(_robot_root(base).GetPath()) + '/'
+        self.view = None
+        try:
+            from isaacsim.core.prims import XFormPrim
+            self.view = XFormPrim(str(base.GetPath()))
+        except Exception:            # noqa: BLE001 - older Isaac: USD transforms
+            self.view = None
+        carb.log_info(f'sim_ir_sensors: IR sensors on {base.GetPath()}')
+        print(f'sim_ir_sensors: publishing forklift/ir1..2 from {base.GetPath()} '
               f'(robot parts under {self.own} ignored)')
+        return True
 
     def close(self):
         self.sub = None
@@ -122,6 +141,8 @@ class SimIR:
         if self.acc < 1.0 / RATE_HZ:
             return
         self.acc = 0.0
+        if (self.base is None or not self.base.IsValid()) and not self._attach():
+            return                   # no robot in this stage
         m = self._pose()
         rot = m.ExtractRotationMatrix()
         for n, (x, y, z) in SENSORS.items():
