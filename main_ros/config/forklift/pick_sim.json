@@ -13,7 +13,7 @@
   "first_level_mm": 20,
   "fork_clearance_mm": 3,
   "insertion_depth_m": 0.085,
-  "lift_travel_mm": 31,
+  "lift_travel_mm": 15,
   "min_pick_distance_m": 0.218,
   "max_pick_distance_m": 0.368,
   "max_lateral_error_m": 0.018,

@@ -80,6 +80,7 @@ class PhysicalPickBack(Node):
         self.lift_ack = False
         self.settle_started = None
         self.retreat_start = None
+        self.stall_since, self.stall_warned = None, False
         self.carry_reference_mm = None
         self.carry_reference_backed = 0.
         self.carry_hits = self.static_hits = 0
@@ -601,6 +602,18 @@ class PhysicalPickBack(Node):
                 self.abort(f"obstáculo trasero a {rear:.3f} m del borde")
                 return
             self.carry_check(self.retreat_start-forward, scan, points)
+            # commanded backwards but the wheels do not turn: something holds the robot
+            # (in the simulation: the lifted box against the shelf above). Said once,
+            # so the log shows it; the phase limit still ends the pick.
+            if abs(speed) > .005:
+                self.stall_since = None
+            elif self.stall_since is None:
+                self.stall_since = now
+            elif now-self.stall_since > 2. and not self.stall_warned:
+                self.stall_warned = True
+                self.get_logger().warning(
+                    f"regresando: la base no se mueve ({forward*100:.1f} cm por regresar): "
+                    "algo la detiene, ¿la caja levantada choca con el estante de arriba?")
             if not self.finished:
                 self.drive_command(-min(self.cfg.max_reverse_speed_mps, max(self.cfg.min_reverse_speed_mps, 1.4*forward)), straight)
         else:
