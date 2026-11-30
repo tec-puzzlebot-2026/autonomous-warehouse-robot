@@ -671,3 +671,16 @@ def test_a_full_trailer_sends_the_box_to_the_drop_zone(tmp_path):
     core, ports, held = _deliver_after(tmp_path, 8)
     assert any('the walnut trailer is full' in t for t in ports.logs), ports.logs[-20:]
     assert held.state == 'floor'
+
+
+def test_vision_debug_keeps_every_detector_on(tmp_path):
+    """Launch vision_debug:=true: every detector stays on (the overlay shows them all);
+    the delivery still works the same."""
+    core, ports = make(tmp_path, [], debug_carry='walnut', vision_always_on=True)
+    held = T.SimBox(0.0, 0.0, 0.0, 0, 'walnut')
+    held.state = 'carried'
+    ports.carried = held
+    T.run(core, ports)
+    assert core.done and held.state == 'dock'
+    assert all(ports.enabled.get(v) for v in rc.VISION), ports.enabled
+    assert not any(on is False for _, _, on in ports.enable_log), ports.enable_log

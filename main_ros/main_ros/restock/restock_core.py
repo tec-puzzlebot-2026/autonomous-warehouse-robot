@@ -224,6 +224,9 @@ class RestockSettings:
     logo_scan_deg: float = 25.0        # no logo in view: look this much left, then right
     # The far box detector runs the whole restocking (not only at the viewpoints).
     boxes_always_on: bool = True
+    # Debug (launch vision_debug:=true): every detector on the whole time, so the
+    # Foxglove overlay (/vision/overlay) shows all of them; the logic is the same.
+    vision_always_on: bool = False
     qr_pair_dt: float = 0.3            # s, QR and box outline must come from ~ the same frame
     logo_min_conf: float = 0.6
     require_logo: bool = False         # True: enter a dock only after its logo was seen
@@ -657,6 +660,8 @@ class RestockCore:
         if self.s.boxes_always_on and self.world is not None and not quiet and \
                 self.phase in self.SEARCH_PHASES:
             on = tuple(on) + ('box_far',)
+        if self.s.vision_always_on:
+            on = VISION
         for v in VISION:
             self.p.enable(v, v in on)
 

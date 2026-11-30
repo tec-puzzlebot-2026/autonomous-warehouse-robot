@@ -176,6 +176,8 @@ class ProgramManager(Node):
         deliver_only = str(self.declare_parameter('deliver_only', '').value or ''
                            ).strip().lower()
         restock_only = restock_only or bool(deliver_only)
+        # Debug: every detector on the whole mission (ArUco too), for the overlay
+        self.vision_debug = bool(self.declare_parameter('vision_debug', False).value)
         # wheels | laser: overrides the mode's odom_source (program_manager.yaml)
         odom_source = str(self.declare_parameter('odom_source', '').value or ''
                           ).strip().lower()
@@ -211,6 +213,9 @@ class ProgramManager(Node):
         if os.path.isfile(restock_file):
             with open(restock_file) as f:
                 self.restock_cfg = yaml.safe_load(f) or {}
+        if self.vision_debug:
+            self.restock_cfg['restock'] = dict(self.restock_cfg.get('restock') or {},
+                                               vision_always_on=True)
         if deliver_only:
             self.restock_cfg.setdefault('restock', {})
             self.restock_cfg['restock'] = dict(self.restock_cfg['restock'] or {},
@@ -236,9 +241,14 @@ class ProgramManager(Node):
             self._log_line(f'map:={map_arg} -> {self.start_folder}'
                            + (f', start_pose {start_pose}' if start_pose else '')
                            + (', restock_only' if restock_only else '')
-                           + (f', deliver_only {deliver_only}' if deliver_only else ''))
+                           + (f', deliver_only {deliver_only}' if deliver_only else '')
+                           + (', vision_debug' if self.vision_debug else ''))
 
         self.steps = self._load_steps()
+        if self.vision_debug:          # the ArUco detector stays on while restocking
+            for st in self.steps:
+                if st.name == 'aruco_detector':
+                    st.off_in_restocking = False
         self.sup = ProcessSupervisor(self.log_dir, logger=self._log_line,
                                      not_in_all=self.cfg.get('not_in_all_log', []) or [])
         topics = self.cfg['topics']
