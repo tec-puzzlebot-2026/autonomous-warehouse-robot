@@ -99,21 +99,34 @@ class _Done:
 
 
 class _LiftHandle:
-    """Done when the measured lift height is within tol_mm of the goal."""
+    """Done when the measured lift height is within tol_mm of the goal. The goal is sent
+    again until then (a new publisher may miss its first message), and the publisher is
+    removed when done: pick_back refuses to run while anyone else can drive the lift."""
 
     def __init__(self, ports, goal_mm, tol_mm):
         self.p, self.goal, self.tol = ports, goal_mm, tol_mm
-        self._canceled = False
+        self._canceled = self._closed = False
+
+    def _close(self):
+        if not self._closed:
+            self._closed = True
+            self.p._drop_lift_pub()
 
     def done(self):
         h = self.p.lift_height
-        return self._canceled or (h is not None and abs(h - self.goal) <= self.tol)
+        reached = h is not None and abs(h - self.goal) <= self.tol
+        if self._canceled or reached:
+            self._close()
+            return True
+        self.p._send_lift(self.goal)
+        return False
 
     def result(self):
         return (False, 'canceled') if self._canceled else (True, '')
 
     def cancel(self):
         self._canceled = True
+        self._close()
 
 
 class _ActionHandle:
@@ -272,7 +285,7 @@ class RestockPorts:
                              durability=QoSDurabilityPolicy.TRANSIENT_LOCAL)
         self.cmd_pub = node.create_publisher(Twist, t['cmd_vel'], 10)
         self.carry_pub = node.create_publisher(Bool, t['carrying'], latched)
-        self.lift_pub = node.create_publisher(Float64, t['lift_goal'], 10)
+        self.lift_pub = None              # only while lift_to runs (see _LiftHandle)
         self.lift_height = None
         node.create_subscription(Float64, t['lift_height'], self._on_lift_height, 10)
         self.seed_pub = node.create_publisher(PoseWithCovarianceStamped, t['slam_set_pose'], 10)
@@ -563,8 +576,18 @@ class RestockPorts:
     def lift_to(self, height_mm, tol_mm=3.0):
         """Lift goal straight to the lift (forklift/target_height_mm), no PickBox: the
         deliver_only debug raises the empty forks to the carrying height."""
-        self.lift_pub.publish(Float64(data=float(height_mm)))
+        self._send_lift(height_mm)
         return _LiftHandle(self, float(height_mm), tol_mm)
+
+    def _send_lift(self, height_mm):
+        if self.lift_pub is None:
+            self.lift_pub = self.node.create_publisher(Float64, self.topics['lift_goal'], 10)
+        self.lift_pub.publish(Float64(data=float(height_mm)))
+
+    def _drop_lift_pub(self):
+        if self.lift_pub is not None:
+            self.node.destroy_publisher(self.lift_pub)
+            self.lift_pub = None
 
     @staticmethod
     def _judge_forklift(status, result):
