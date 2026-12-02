@@ -130,6 +130,15 @@ def test_the_real_robot_starts_the_lift_and_the_bridge_with_the_real_pick_config
     real = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['modes']['real']
     cmd = real['placeholders']['forklift_cmd']
     assert 'forklift_bridge' in cmd and 'pick_real.json' in cmd
+    controller = next(s for s in yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['steps']
+                      if s['name'] == 'forklift_controller')
+    operate = next(s for s in yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['steps']
+                   if s['name'] == 'forklift_operate')
+    assert 'ros2 run control_forklift controlador' in controller['cmd']
+    assert 'ros2 run control_forklift operar' in operate['cmd']
+    assert operate['ready'] == [{'message_equals': '/forklift/state=READY_STOPPED'}]
+    assert any('control_forklift/(controlador|operar)' in pattern for pattern in
+               yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['stale_process_patterns'])
 
 
 def test_the_real_pick_config_loads_and_drives_on_its_own_topic():
@@ -138,7 +147,8 @@ def test_the_real_pick_config_loads_and_drives_on_its_own_topic():
     sim = PickConfig.load(CONFIG / 'forklift' / 'pick_sim.json')
     assert real.carry_sensor == 'ir_cover'
     assert real.cmd_vel_topic not in ('/cmd_vel', '/cmd_vel_in')
+    assert real.lift_max_height_mm == 110  # real effective travel; sim has a taller lift
     for k in ('fork_reach_m', 'fork_tip_height_at_zero_mm', 'ir1_forward_offset_m',
-              'rear_overhang_m', 'first_level_mm', 'lift_max_height_mm'):
+              'rear_overhang_m', 'first_level_mm'):
         assert getattr(real, k) == getattr(sim, k), k       # the same CAD
     assert 'camera_optical_frame' in real.static_transforms

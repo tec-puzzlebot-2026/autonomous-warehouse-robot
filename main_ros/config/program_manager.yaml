@@ -73,6 +73,7 @@ modes:
       # calibration (forklift_calibrate wrote it on this robot) and the controller's
       # local socket (forklift_controller owns the port, forklift_operate talks to it).
       forklift_port: /dev/serial/by-id/usb-SIPEED_JTAG_Debugger_FactoryAIOT_Pro-if01-port0
+      forklift_overlay: ~/forklift_ws/install/setup.bash
       forklift_calibration: ~/forklift_ws/calibracion_elevador.json
       forklift_socket: /tmp/control_forklift-mission.sock
       # PickBox / SetDownBox: the bridge runs pick_back (pick_real.json, the CAD numbers
@@ -172,6 +173,7 @@ stale_process_patterns:
   - 'lib/robot_state_publisher/robot_state_publisher( |$)'
   - 'lib/rf2o_laser_odometry/rf2o_laser_odometry_node( |$)'
   - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_controller)( |$)'
+  - 'lib/control_forklift/(controlador|operar)( |$)'
 
 # =============================================================================
 # Steps, started in this order. Each waits for its readiness checks before
@@ -394,26 +396,26 @@ steps:
     timeout_s: 30
     hint: "Isaac: the ROS2_Forklift graph (/forklift/joint_command) and /joint_states with the forklift slide joints."
 
-  # Real: the lift. forklift_controller owns the Tang's serial port (it is not a ROS
-  # node: ready once its socket exists); forklift_operate is the ROS side
-  # (forklift/target_height_mm in, current_height_mm, state, the IR readings out).
+  # Real: use the control_forklift package already validated on the Jetson. Its
+  # operar node homes on D3 or D5 at startup; only READY_STOPPED means that the
+  # physical bottom switch has set B and the mission may start.
   - name: forklift_controller
     modes: [real]
     stage: restocking
-    cmd: "ros2 run main_ros forklift_controller --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket}"
+    cmd: "source {forklift_overlay} && ros2 run control_forklift controlador --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket}"
     ready:
       - path: "{forklift_socket}"
     timeout_s: 20
-    hint: "The Tang on USB (ls /dev/serial/by-id/: forklift_port), the lift calibration file (forklift_calibration; ros2 run main_ros forklift_calibrate writes it), nobody else on the port."
+    hint: "Check forklift_overlay, the Tang USB port and the calibrated JSON. The controller must own the port alone."
 
   - name: forklift_operate
     modes: [real]
     stage: restocking
-    cmd: "ros2 run main_ros forklift_operate --calibration {forklift_calibration} --socket {forklift_socket} --ros-args -p use_sim_time:=false"
+    cmd: "source {forklift_overlay} && ros2 run control_forklift operar --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket} --ros-args -p use_sim_time:=false"
     ready:
-      - message: /forklift/current_height_mm
-    timeout_s: 30
-    hint: "forklift_controller must be running (its socket: forklift_socket); the Tang answering on its serial port."
+      - message_equals: /forklift/state=READY_STOPPED
+    timeout_s: 45
+    hint: "Wait for READY_STOPPED after operar touches D3 or D5; inspect the operar log for a homing fault or missing switch telemetry."
 
   # PickBox / SetDownBox server (forklift_cmd per mode above): forklift_bridge
   # (control_forklift's pick_back) on sim_forklift (sim) or forklift_operate (real).

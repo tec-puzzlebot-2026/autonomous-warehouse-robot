@@ -52,6 +52,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Float64, String
+from std_srvs.srv import Trigger
 from warehouse_msgs.action import PickBox, SetDownBox
 
 LEVELS = {PickBox.Goal.LEVEL_FLOOR: 'floor', PickBox.Goal.LEVEL_1: 'first'}
@@ -93,6 +94,7 @@ class ForkliftBridge(Node):
                                  callback_group=group)
         self.create_subscription(String, 'forklift/state', self.on_lift_state, 10,
                                  callback_group=group)
+        self.stop_client = self.create_client(Trigger, 'forklift/stop', callback_group=group)
         self.lock = threading.Lock()
         ActionServer(self, PickBox, '/forklift/pick_box', self.execute_pick,
                      callback_group=group, goal_callback=self.accept,
@@ -155,7 +157,7 @@ class ForkliftBridge(Node):
             ok, reason, canceled = self.run_pick(goal_handle, g.box_id, level)
         if canceled:
             goal_handle.canceled()
-            result.success, result.reason = False, 'canceled'
+            result.success, result.reason = False, reason
             return result
         goal_handle.succeed()
         result.success, result.reason = ok, reason
@@ -215,6 +217,22 @@ class ForkliftBridge(Node):
             pass
 
     # ── SetDownBox ───────────────────────────────────────────────────────
+    def stop_lift(self):
+        """Ask the lift owner to hold position after a canceled or timed-out deposit."""
+        if not self.stop_client.wait_for_service(timeout_sec=0.5):
+            return 'forklift/stop unavailable'
+        future = self.stop_client.call_async(Trigger.Request())
+        deadline = time.monotonic() + 2.0
+        while not future.done() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not future.done():
+            return 'forklift/stop timed out'
+        try:
+            result = future.result()
+        except Exception as exc:
+            return f'forklift/stop failed: {exc}'
+        return None if result.success else f'forklift/stop failed: {result.message}'
+
     def execute_set_down(self, goal_handle):
         g = goal_handle.request
         result = SetDownBox.Result()
@@ -222,7 +240,7 @@ class ForkliftBridge(Node):
             ok, reason, canceled = self.lower(goal_handle)
         if canceled:
             goal_handle.canceled()
-            result.success, result.reason = False, 'canceled'
+            result.success, result.reason = False, reason
             return result
         goal_handle.succeed()
         result.success, result.reason = ok, reason
@@ -246,7 +264,9 @@ class ForkliftBridge(Node):
             self.feedback(goal_handle, SetDownBox, f'lowering to {self.set_down_mm:.0f} mm')
             while True:
                 if goal_handle.is_cancel_requested:
-                    return False, 'canceled', True
+                    stop_error = self.stop_lift()
+                    return False, ('canceled' if stop_error is None else
+                                   f'canceled; {stop_error}'), True
                 state, acked = self.status['lift'], self.status['lift_ack']
                 if acked and state.startswith(('FAULT', 'GOAL_NOT_REACHED')):
                     return False, 'lift: ' + state, False
@@ -260,7 +280,9 @@ class ForkliftBridge(Node):
                     self.feedback(goal_handle, SetDownBox, 'box on the floor')
                     return True, '', False
                 if time.monotonic() - sent > self.set_down_timeout:
-                    return False, f'lift did not arrive in {self.set_down_timeout:.0f} s', False
+                    stop_error = self.stop_lift()
+                    reason = f'lift did not arrive in {self.set_down_timeout:.0f} s'
+                    return False, reason if stop_error is None else reason + '; ' + stop_error, False
                 time.sleep(0.05)
         finally:
             self.destroy_publisher(pub)

@@ -282,7 +282,7 @@ class ProgramManager(Node):
                                  self._on_landmarks, 5)
 
         # ── readiness probes ─────────────────────────────────────────────
-        self._msg_probes = {}           # topic -> {'seen', 'sub'}
+        self._msg_probes = {}           # (topic, expected_data) -> {'seen', 'sub'}
         self._ready_steps = set()       # names of steps found ready (sticky while alive)
         self._graph_cache = (0.0, set(), set(), set())
         self._sim_clock = {'first': None, 'last': None, 'wall': 0.0}
@@ -393,6 +393,10 @@ class ProgramManager(Node):
             (kind, value), = check.items()
             if kind == 'message':
                 self._drop_probe(value)
+            elif kind == 'message_equals':
+                topic, separator, expected = value.partition('=')
+                if separator:
+                    self._drop_probe(topic, expected)
         return self.sup.start(step.name, ' '.join(step.cmd.format(**self.placeholders).split()))
 
     def alive(self, step):
@@ -668,38 +672,49 @@ class ProgramManager(Node):
                     and time.monotonic() - c['wall'] < 5.0)
         if kind == 'message':
             return self._message_seen(value, topics)
+        if kind == 'message_equals':
+            topic, separator, expected = value.partition('=')
+            if not separator or not topic or not expected:
+                self._log_line(f'invalid message_equals readiness check {check}')
+                return False
+            return self._message_seen(topic, topics, expected)
         if kind == 'path':                 # a file or socket exists (non-ROS programs)
             return os.path.exists(os.path.expanduser(str(value)))
         self._log_line(f'unknown readiness check {check}')
         return False
 
-    def _message_seen(self, topic, topics):
-        """True once a message arrived on `topic`. The probe subscription (raw, no
-        decoding) is removed after the first message: staying subscribed to the
-        scans, encoders and map would wake this node dozens of times a second."""
-        probe = self._msg_probes.get(topic)
+    def _message_seen(self, topic, topics, expected=None):
+        """True after a message arrives, or after its data matches `expected`.
+
+        The probe is removed after a match so high-rate topics do not keep waking
+        the manager. A new process start drops its probe and requires a fresh match.
+        """
+        key = (topic, expected)
+        probe = self._msg_probes.get(key)
         if probe is None:
             types = topics.get(topic)
             if not types or get_message is None:
                 return False
             probe = {'seen': False, 'sub': None}
 
-            def on_msg(_msg, p=probe):
-                p['seen'] = True
+            def on_msg(msg, p=probe):
+                if expected is None or getattr(msg, 'data', None) == expected:
+                    p['seen'] = True
             try:
                 probe['sub'] = self.create_subscription(
-                    get_message(types[0]), topic, on_msg, qos_profile_sensor_data, raw=True)
+                    get_message(types[0]), topic, on_msg, qos_profile_sensor_data,
+                    raw=(expected is None))
             except Exception as exc:
                 self._log_line(f'cannot probe {topic}: {exc}')
                 return False
-            self._msg_probes[topic] = probe
+            self._msg_probes[key] = probe
         if probe['seen'] and probe['sub'] is not None:
             self.destroy_subscription(probe['sub'])
             probe['sub'] = None
         return probe['seen']
 
-    def _drop_probe(self, topic):
-        probe = self._msg_probes.pop(topic, None)
+    def _drop_probe(self, topic, expected=None):
+        probe = self._msg_probes.pop((topic, expected), None)
         if probe and probe['sub'] is not None:
             self.destroy_subscription(probe['sub'])
 

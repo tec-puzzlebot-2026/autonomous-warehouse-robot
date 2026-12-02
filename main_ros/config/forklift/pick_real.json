@@ -8,7 +8,7 @@
   "fork_thickness_mm": 6,
   "base_half_width_m": 0.135,
   "rear_overhang_m": 0.157,
-  "lift_max_height_mm": 246,
+  "lift_max_height_mm": 110,
   "floor_level_mm": 0,
   "first_level_mm": 20,
   "fork_clearance_mm": 3,
