@@ -9,15 +9,17 @@
 # 5-10 min per model on a Nano, with a running timer; close the robot stack first (RAM).
 # An engine newer than its .onnx is kept (already built from it); FORCE=1 rebuilds anyway.
 # Environment: MODELS_DIR (default main_ros/main_ros/vision/models), FORCE (default 0),
-#              WORKSPACE_MB (default 256), TACTICS (default -CUBLAS,-CUBLAS_LT,-CUDNN:
-#              TensorRT's own kernels only, so cuBLAS and cuDNN need not be loaded at run
-#              time - a lot of RAM on a 2 GB board; set TACTICS= to allow them).
+#              WORKSPACE_MB (default 512), TACTICS (default -CUBLAS_LT,-CUDNN: cuDNN and
+#              cuBLAS-LT are never loaded at run time - RAM on a 2 GB board. cuBLAS stays:
+#              on the Nano it is TensorRT 8.2's only MatMul for YOLO11's attention block,
+#              and without it the build fails with "Could not find any implementation for
+#              node .../attn/MatMul". TACTICS= allows everything).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODELS="${MODELS_DIR:-$HERE/../../main_ros/vision/models}"
-WORKSPACE_MB="${WORKSPACE_MB:-256}"
-TACTICS="${TACTICS--CUBLAS,-CUBLAS_LT,-CUDNN}"
+WORKSPACE_MB="${WORKSPACE_MB:-512}"
+TACTICS="${TACTICS--CUBLAS_LT,-CUDNN}"
 
 TRTEXEC="${TRTEXEC:-$(command -v trtexec || true)}"
 if [ -z "$TRTEXEC" ]; then           # JetPack installs it with libnvinfer-bin, off the PATH
