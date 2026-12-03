@@ -38,6 +38,12 @@ Publishes
                                                  # boxes it already handled and takes the next)
         {"found": false, ...} when nothing near is seen.
     /box_target/debug   sensor_msgs/Image (bgr8), ONLY computed while someone subscribes
+    /box_target/status  std_msgs/String, JSON, 1 Hz, ONLY once the model has loaded and run
+                        one warm-up frame: {"ready": true, "backend": ..., "enabled": ...}.
+                        The Program Manager waits for it (a node that exists but whose
+                        model failed to load is not ready).
+The camera is subscribed only while enabled (a disabled detector costs nothing), and
+frames are deserialized only when processed (max_rate_hz skips them as raw bytes).
 Images are processed newest-first with a depth-1 best-effort queue: if inference is slower
 than the camera, old frames are dropped instead of piling up latency.
 """
@@ -53,6 +59,7 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.serialization import deserialize_message
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
 
@@ -81,6 +88,18 @@ def image_to_bgr(msg):
     return a
 
 
+def warm_up(det, frame_wh):
+    """One grey frame through the whole pipeline: the first inference is the slow one
+    (TensorRT/CUDA set-up), and a broken model fails here, at start-up, not mid-mission.
+    Returns the time it took (ms)."""
+    w, h = [int(v) for v in frame_wh]
+    t0 = time.perf_counter()
+    det.detect(np.full((h, w, 3), 114, np.uint8))
+    if hasattr(det, "prev"):
+        det.prev = None
+    return 1e3 * (time.perf_counter() - t0)
+
+
 def bgr_to_image(img, header):
     m = Image()
     m.header = header
@@ -91,8 +110,10 @@ def bgr_to_image(img, header):
 
 
 class BoxTargetNode(Node):
-    def __init__(self):
-        super().__init__("box_target")
+    def __init__(self, node_name="box_target", **kwargs):
+        # node_name / kwargs (parameter_overrides): several detectors in one process
+        # (vision_host.py, one CUDA context for all of them on the Jetson)
+        super().__init__(node_name, **kwargs)
         self.enabled = bool(self.declare_parameter("enabled", True).value)
         rate = float(self.declare_parameter("max_rate_hz", 0.0).value)
         self.min_period = 1.0 / rate if rate > 0 else 0.0
@@ -103,7 +124,14 @@ class BoxTargetNode(Node):
         topic = self.declare_parameter("image_topic", "/camera/image_raw").value
         if not model:
             raise SystemExit("set the model parameter:  --ros-args -p model:=/path/best.engine")
-        self.det = NearBoxDetector(os.path.expanduser(model), settings, backend)
+        try:
+            self.det = NearBoxDetector(os.path.expanduser(model), settings, backend)
+            warm_ms = warm_up(self.det, self.det.s["frame"])
+        except BaseException as e:                  # SystemExit too (net size mismatch)
+            self.get_logger().fatal("model %s did NOT load: %s: %s"
+                                    % (model, type(e).__name__, e))
+            self.destroy_node()
+            raise
         # Overrides of the yaml (0 / empty = keep the yaml's): a higher confidence and
         # the carton colour gate (near_box.py), so walls and markers are not boxes.
         min_conf = float(self.declare_parameter("min_conf", 0.0).value)
@@ -124,32 +152,56 @@ class BoxTargetNode(Node):
         s = self.det.s
         self.get_logger().info(
             "backend %s | roi %s -> net %s | min size %s px | conf >= %.2f | carton colour "
-            ">= %.0f %% | topic %s" % (self.det.be.name, s["roi"], s["net"], s["min_size_px"],
-                                       float(s["conf"]), 100 * float(s.get("min_color_fraction", 0)),
-                                       topic))
+            ">= %.0f %% | topic %s | warm-up %.0f ms" % (
+                self.det.be.name, s["roi"], s["net"], s["min_size_px"], float(s["conf"]),
+                100 * float(s.get("min_color_fraction", 0)), topic, warm_ms))
 
-        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST)
-        self.sub = self.create_subscription(Image, topic, self.on_image, qos)
+        self.topic = topic
+        self.qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
+                              history=HistoryPolicy.KEEP_LAST)
+        self.sub = None
         self.pub = self.create_publisher(String, "~/target", 10)
         self.pub_dbg = self.create_publisher(Image, "~/debug", 1)
         self.create_subscription(Bool, "~/enable", self.on_enable, 10)
         self.n, self.t_sum, self.t_log = 0, 0.0, time.time()
+        self.last_ms = None
+        self._subscribe(self.enabled)
+        self.pub_status = self.create_publisher(String, "~/status", 1)
+        self.create_timer(1.0, self.publish_status)
+        self.publish_status()
 
-    def on_enable(self, msg):
-        if bool(msg.data) != self.enabled:
-            self.enabled = bool(msg.data)
-            self.det.prev = None                    # forget the last target when switched
-            self.get_logger().info("enabled" if self.enabled else "disabled (no inference)")
-            if not self.enabled:
-                self.pub.publish(String(data=json.dumps({"found": False, "disabled": True})))
+    def publish_status(self):
+        self.pub_status.publish(String(data=json.dumps({
+            "ready": True, "backend": self.det.be.name, "enabled": self.enabled,
+            "ms": self.last_ms})))
 
-    def on_image(self, msg):
+    def _subscribe(self, on):
+        """Camera subscription only while enabled; raw bytes, deserialized when used."""
+        if on and self.sub is None:
+            self.sub = self.create_subscription(Image, self.topic, self.on_raw, self.qos, raw=True)
+        elif not on and self.sub is not None:
+            self.destroy_subscription(self.sub)
+            self.sub = None
+
+    def on_raw(self, raw):
         if not self.enabled:
             return
         now = time.monotonic()
         if self.min_period and now - self.last_t < self.min_period:
             return
         self.last_t = now
+        self.process(deserialize_message(raw, Image))
+
+    def on_enable(self, msg):
+        if bool(msg.data) != self.enabled:
+            self.enabled = bool(msg.data)
+            self.det.prev = None                    # forget the last target when switched
+            self.get_logger().info("enabled" if self.enabled else "disabled (no inference)")
+            self._subscribe(self.enabled)
+            if not self.enabled:
+                self.pub.publish(String(data=json.dumps({"found": False, "disabled": True})))
+
+    def process(self, msg):
         try:
             frame = image_to_bgr(msg)
         except ValueError as e:
@@ -159,6 +211,7 @@ class BoxTargetNode(Node):
         self.det.dropped = {}
         target = self.det.detect(frame)
         ms = 1e3 * (time.perf_counter() - t0)
+        self.last_ms = round(ms, 1)
 
         stamp = msg.header.stamp.sec + 1e-9 * msg.header.stamp.nanosec
         out = {"found": target is not None, "stamp": stamp, "ms": round(ms, 1), "n_det": self.det.n_det,

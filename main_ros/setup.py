@@ -204,6 +204,8 @@ setup(
             # Detectors: company logos, boxes (near: box_target, far: box_target as box_far), QR
             'logo_detector = main_ros.vision.logos.logo_detector_node:main',
             'box_target = main_ros.vision.boxes.box_target_node:main',
+            # Jetson: logo_detector, box_far and box_target in one process (one CUDA context)
+            'vision_gpu = main_ros.vision.vision_host:main',
             'qr_reader = main_ros.vision.qr.qr_reader_node:main',
 
             # PickBox / SetDownBox placeholder until the forklift node exists

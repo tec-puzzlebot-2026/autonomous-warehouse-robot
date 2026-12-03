@@ -265,14 +265,79 @@ class OrtBackend:
         return self.sess.run(self.outs, {self.inp: blob})
 
 
+class _CudaRuntime:
+    """The few CUDA runtime calls a TensorRT engine needs, through ctypes.
+
+    No torch and no pycuda: importing torch with CUDA costs several hundred MB on a
+    2 GB Jetson Nano, and neither exists for Python 3.8 on JetPack 4.6 anyway. The
+    driver's primary context is shared with TensorRT, so the pointers are valid there.
+    Host buffers are plain numpy arrays (cached for the CPU, which pinned memory on the
+    Nano is not), copied with cudaMemcpyAsync on our own stream.
+    """
+    H2D, D2H = 1, 2
+
+    def __init__(self):
+        import ctypes
+        import ctypes.util
+        self.ct = ctypes
+        names = []
+        found = ctypes.util.find_library("cudart")
+        if found:
+            names.append(found)
+        for var in ("CUDA_HOME", "CUDA_PATH"):
+            if os.environ.get(var):
+                names.append(os.path.join(os.environ[var], "lib64", "libcudart.so"))
+        names += ["libcudart.so", "libcudart.so.10.2", "libcudart.so.11.0", "libcudart.so.12"]
+        self.lib, err = None, None
+        for name in names:
+            try:
+                self.lib = ctypes.CDLL(name)
+                break
+            except OSError as e:
+                err = e
+        if self.lib is None:
+            raise ImportError("CUDA runtime (libcudart) not found: %s" % err)
+        vp, sz, L = ctypes.c_void_p, ctypes.c_size_t, self.lib
+        L.cudaMalloc.argtypes = [ctypes.POINTER(vp), sz]
+        L.cudaFree.argtypes = [vp]
+        L.cudaMemcpyAsync.argtypes = [vp, vp, sz, ctypes.c_int, vp]
+        L.cudaStreamCreate.argtypes = [ctypes.POINTER(vp)]
+        L.cudaStreamSynchronize.argtypes = [vp]
+        L.cudaGetErrorString.argtypes = [ctypes.c_int]
+        L.cudaGetErrorString.restype = ctypes.c_char_p
+
+    def _check(self, code, what):
+        if code != 0:
+            raise RuntimeError("%s: CUDA error %d (%s)" % (
+                what, code, self.lib.cudaGetErrorString(code).decode(errors="replace")))
+
+    def malloc(self, nbytes):
+        p = self.ct.c_void_p()
+        self._check(self.lib.cudaMalloc(self.ct.byref(p), max(int(nbytes), 1)), "cudaMalloc")
+        return int(p.value)
+
+    def stream(self):
+        s = self.ct.c_void_p()
+        self._check(self.lib.cudaStreamCreate(self.ct.byref(s)), "cudaStreamCreate")
+        return int(s.value or 0)
+
+    def copy(self, dst, src, nbytes, kind, stream):
+        self._check(self.lib.cudaMemcpyAsync(dst, src, int(nbytes), kind, stream),
+                    "cudaMemcpyAsync")
+
+    def sync(self, stream):
+        self._check(self.lib.cudaStreamSynchronize(stream), "cudaStreamSynchronize")
+
+
 class TrtBackend:
-    """TensorRT engine (JetPack 4.6 = TensorRT 8.2; also TensorRT 10). GPU buffers via torch.
-    Accepts engines from trtexec and from 'yolo export format=engine' (metadata header)."""
+    """TensorRT engine (JetPack 4.6 = TensorRT 8.2; also TensorRT 10), GPU buffers through
+    the CUDA runtime (ctypes, no torch). Accepts engines from trtexec and from
+    'yolo export format=engine' (metadata header). The engine must have been built on
+    this very device and TensorRT version (scripts/jetson/build_engines.sh)."""
 
     def __init__(self, path):
         import tensorrt as trt
-        import torch
-        self.torch = torch
+        self.cuda = _CudaRuntime()
         logger = trt.Logger(trt.Logger.WARNING)
         trt.init_libnvinfer_plugins(logger, "")
         with open(path, "rb") as f:
@@ -283,43 +348,63 @@ class TrtBackend:
             data = data[4 + n:]
         except Exception:
             pass
-        self.engine = trt.Runtime(logger).deserialize_cuda_engine(data)
+        self.runtime = trt.Runtime(logger)           # must outlive the engine
+        self.engine = self.runtime.deserialize_cuda_engine(data)
+        if self.engine is None:
+            raise RuntimeError("TensorRT could not load %s: an engine only runs on the device "
+                               "and TensorRT version it was built with - rebuild it here "
+                               "(scripts/jetson/build_engines.sh)" % path)
         self.ctx = self.engine.create_execution_context()
         self.v10 = hasattr(self.engine, "num_io_tensors")
-        tdt = {trt.float32: torch.float32, trt.float16: torch.float16}
-        self.inputs, outs = [], []
+        tensors = []                                 # (name, is_input, shape, numpy dtype)
         if self.v10:
-            names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)]
-            for nm in names:
-                t = torch.empty(tuple(self.engine.get_tensor_shape(nm)),
-                                dtype=tdt[self.engine.get_tensor_dtype(nm)], device="cuda")
-                self.ctx.set_tensor_address(nm, t.data_ptr())
-                is_in = self.engine.get_tensor_mode(nm) == trt.TensorIOMode.INPUT
-                (self.inputs if is_in else outs).append((nm, t))
-            self.stream = torch.cuda.Stream()
+            for i in range(self.engine.num_io_tensors):
+                nm = self.engine.get_tensor_name(i)
+                tensors.append((nm, self.engine.get_tensor_mode(nm) == trt.TensorIOMode.INPUT,
+                                tuple(self.engine.get_tensor_shape(nm)),
+                                trt.nptype(self.engine.get_tensor_dtype(nm))))
         else:
-            self.bindings = []
             for i in range(self.engine.num_bindings):
-                nm = self.engine.get_binding_name(i)
-                t = torch.empty(tuple(self.engine.get_binding_shape(i)),
-                                dtype=tdt[self.engine.get_binding_dtype(i)], device="cuda")
-                self.bindings.append(int(t.data_ptr()))
-                (self.inputs if self.engine.binding_is_input(i) else outs).append((nm, t))
-        self.outs = [t for _, t in sorted(outs)]       # output0, output1
-        self.inp = self.inputs[0][1]
-        self.fp16 = self.inp.dtype == torch.float16
-        self.net = [int(self.inp.shape[3]), int(self.inp.shape[2])]
+                tensors.append((self.engine.get_binding_name(i), self.engine.binding_is_input(i),
+                                tuple(self.engine.get_binding_shape(i)),
+                                trt.nptype(self.engine.get_binding_dtype(i))))
+        self.stream = self.cuda.stream()
+        self.bindings, ins, outs = [], [], []
+        for nm, is_in, shape, dt in tensors:
+            shape = tuple(int(d) for d in shape)
+            if any(d < 0 for d in shape):
+                raise RuntimeError("%s: tensor %s has a dynamic shape %s - export the ONNX with "
+                                   "a fixed imgsz" % (path, nm, shape))
+            host = np.zeros(shape, dtype=dt)
+            dev = self.cuda.malloc(host.nbytes)
+            self.bindings.append(dev)
+            if self.v10:
+                self.ctx.set_tensor_address(nm, dev)
+            (ins if is_in else outs).append((nm, dev, host))
+        if len(ins) != 1:
+            raise RuntimeError("%s: expected one input, got %d" % (path, len(ins)))
+        self.inp = ins[0]
+        self.outs = sorted(outs, key=lambda o: o[0])  # output0, output1
+        shp = self.inp[2].shape
+        self.fp16 = self.inp[2].dtype == np.float16
+        self.net = [int(shp[3]), int(shp[2])]
         self.name = "tensorrt " + trt.__version__ + (" fp16-io" if self.fp16 else "")
 
     def __call__(self, blob):
-        torch = self.torch
-        self.inp.copy_(torch.from_numpy(blob))
+        c, s = self.cuda, self.stream
+        _, dev, host = self.inp
+        np.copyto(host, blob, casting="same_kind")
+        c.copy(dev, host.ctypes.data, host.nbytes, c.H2D, s)
         if self.v10:
-            self.ctx.execute_async_v3(self.stream.cuda_stream)
-            self.stream.synchronize()
+            ok = self.ctx.execute_async_v3(s)
         else:
-            self.ctx.execute_v2(self.bindings)
-        return [o.float().cpu().numpy() for o in self.outs]
+            ok = self.ctx.execute_async_v2(self.bindings, s)
+        if not ok:
+            raise RuntimeError("TensorRT inference failed")
+        for _, dev_o, host_o in self.outs:
+            c.copy(host_o.ctypes.data, dev_o, host_o.nbytes, c.D2H, s)
+        c.sync(s)
+        return [h.astype(np.float32) for _, _, h in self.outs]   # copies: buffers are reused
 
 
 def make_backend(path, kind="auto"):

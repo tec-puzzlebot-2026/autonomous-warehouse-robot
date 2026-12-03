@@ -98,7 +98,10 @@ modes:
       image_topic: /camera/image_rect       # color-corrected: what the models were trained on
       aruco_config: aruco_localization.yaml # the measured camera mount
       ekf_args: ""
-      # TensorRT FP16 engines built on the Jetson from the .onnx files (same folder).
+      # TensorRT FP16 engines built ON the Jetson from the .onnx files (same folder):
+      #   main_ros/scripts/jetson/build_engines.sh   (needs TensorRT for Python 3.8:
+      #   main_ros/scripts/jetson/install_tensorrt_python.sh). All three run in ONE
+      #   process (step vision_gpu below): one CUDA context instead of three.
       logo_model: logos_yolo11n.engine
       box_far_model: boxes_seg_v1.engine
       box_near_model: boxes_seg_v2.engine
@@ -161,7 +164,7 @@ stale_process_patterns:
   - 'sendero\.launch\.py'
   - 'lib/frontera/exploration_manager( |$)'
   - '__node:=foxglove_bridge_mission'
-  - 'lib/main_ros/(scan_filter|vision_overlay|landmark_mapper|logo_detector|box_target|qr_reader|aruco_detector|forklift_placeholder|encoder_bridge|ekf_localization)( |$)'
+  - 'lib/main_ros/(scan_filter|vision_overlay|landmark_mapper|logo_detector|box_target|vision_gpu|qr_reader|aruco_detector|forklift_placeholder|encoder_bridge|ekf_localization)( |$)'
   - 'ekf_localization\.launch\.py'
   - 'robot_description\.launch\.py'
   - 'vision\.launch\.py'
@@ -305,14 +308,31 @@ steps:
     timeout_s: 30
     hint: "Check /camera/image_raw and /camera/camera_info."
 
+  # Readiness of every detector: its ~/status topic, published only once the model has
+  # loaded and run a warm-up frame (the node alone exists before the model loads).
   - name: logo_detector
+    modes: [sim]                 # real robot: inside vision_gpu (below)
     stage: quality
     critical: false
     cmd: "ros2 run main_ros logo_detector --ros-args -p model:={logo_model} -p image_topic:={image_topic} -p max_rate_hz:=2.0 -p use_sim_time:={use_sim_time}"
     ready:
-      - node: /logo_detector
+      - message: /logo_detector/status
     timeout_s: 60
-    hint: "Set logo_model under modes in this file (.engine, .onnx or .pt)."
+    hint: "Set logo_model under modes in this file (.engine, .onnx or .pt). The model error is in logo_detector.txt."
+
+  # Real robot: the logo, far-box and near-box networks in ONE process on the GPU (one
+  # CUDA context instead of three on the 2 GB Nano; the inferences take turns). Same
+  # node names, topics and ~/enable switches as the separate executables.
+  - name: vision_gpu
+    modes: [real]
+    stage: quality
+    cmd: "ros2 run main_ros vision_gpu logo_detector:model:={logo_model} logo_detector:max_rate_hz:=2.0 box_far:model:={box_far_model} box_far:settings:={config_dir}/box_far.yaml box_far:enabled:=false box_far:max_rate_hz:=5.0 box_target:model:={box_near_model} box_target:enabled:=false box_target:min_conf:=0.45 box_target:low_conf:=0.20 box_target:min_color_fraction:=0.15 all:image_topic:={image_topic} all:use_sim_time:={use_sim_time}"
+    ready:
+      - message: /logo_detector/status
+      - message: /box_far/status
+      - message: /box_target/status
+    timeout_s: 120
+    hint: "The model error is in vision_gpu.txt. No tensorrt for Python: main_ros/scripts/jetson/install_tensorrt_python.sh. No .engine files: main_ros/scripts/jetson/build_engines.sh."
 
   # Foxglove: the camera image with every detector's result drawn on it (ArUco, logos,
   # far / near boxes, QR) on /vision/overlay. Draws only while someone watches it.
@@ -357,13 +377,15 @@ steps:
     hint: "No ekf_landmarks.yaml means no ArUco was found while mapping; Planisferio then needs a pose from Foxglove (2D Pose Estimate)."
 
   - name: box_far
+    modes: [sim]                 # real robot: inside vision_gpu
     stage: restocking
     cmd: "ros2 run main_ros box_target --ros-args -r __node:=box_far -p model:={box_far_model} -p settings:={config_dir}/box_far.yaml -p enabled:=false -p max_rate_hz:=5.0 -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
     ready:
-      - node: /box_far
+      - message: /box_far/status
     timeout_s: 60
 
   - name: box_target
+    modes: [sim]                 # real robot: inside vision_gpu
     stage: restocking
     # The NEAR model: switched on only during the docking looks (with box_far and the
     # QR reader); loaded but idle (no inference, ~0 CPU) the rest of the time.
@@ -372,7 +394,7 @@ steps:
     # carton-coloured detection is a box (a white wall or a marker is not).
     cmd: "ros2 run main_ros box_target --ros-args -p model:={box_near_model} -p enabled:=false -p min_conf:=0.45 -p low_conf:=0.20 -p min_color_fraction:=0.15 -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
     ready:
-      - node: /box_target
+      - message: /box_target/status
     timeout_s: 60
 
   - name: qr_reader
