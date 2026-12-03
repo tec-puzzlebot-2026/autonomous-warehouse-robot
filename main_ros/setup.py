@@ -190,6 +190,7 @@ setup(
             'program_manager = main_ros.control.program_manager:main',
             'mission_monitor = main_ros.control.mission_monitor:main',
             'host_manager = main_ros.control.host_manager:main',
+            'fetch_robot_logs = main_ros.control.host_manager:fetch_main',
 
             # ==========================================
             # PHASE 2: RESTOCKING

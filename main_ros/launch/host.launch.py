@@ -35,7 +35,7 @@ def generate_launch_description():
             name='host_manager',
             output='screen',
             emulate_tty=True,
-            sigterm_timeout='20',
+            sigterm_timeout='90',
             sigkill_timeout='5',
         ),
     ])

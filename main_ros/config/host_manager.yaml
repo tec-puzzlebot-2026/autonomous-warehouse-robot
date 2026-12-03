@@ -19,6 +19,16 @@ robot:
     setup: "source /opt/ros/humble/setup.bash && source ~/te3003b_ws/install/setup.bash"
     foxglove: ws://localhost:8765 # the bridge runs on this PC (local_bridge)
     local_bridge: true            # the Jetson has no foxglove_bridge: run it here over DDS
+    fetch_logs:                   # on close: copy the robot's logs to this PC (ssh key login)
+      enabled: true               # by hand any time: ros2 run main_ros fetch_robot_logs
+      local_dir: ~/jetson_logs    # one subfolder per remote dir
+      remote_dirs:                # on the Jetson ("~" = its home)
+        - ~/te3003b_ws/src/autonomous-warehouse-robot/main_ros/logs
+        - ~/.ros/puzzlebot_bringup
+        - ~/perf_logs             # tegrastats / top captures, if you write them there
+      keep: 5                     # without rsync: only the newest 5 run folders
+      wait_s: 8.0                 # let the Program Manager close its scripts and write its report
+      timeout_s: 120
 
 exit_with_monitor: true           # monitor window closed (after X, or Q) -> close everything here
 

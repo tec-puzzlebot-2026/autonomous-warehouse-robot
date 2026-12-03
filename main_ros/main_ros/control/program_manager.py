@@ -249,8 +249,11 @@ class ProgramManager(Node):
             for st in self.steps:
                 if st.name == 'aruco_detector':
                     st.off_in_restocking = False
+        perf = [dict(c) for c in (mode_cfg.get('perf_capture') or []) if c and c.get('cmd')]
         self.sup = ProcessSupervisor(self.log_dir, logger=self._log_line,
-                                     not_in_all=self.cfg.get('not_in_all_log', []) or [])
+                                     not_in_all=list(self.cfg.get('not_in_all_log', []) or [])
+                                     + [str(c.get('name', 'perf')) for c in perf])
+        self._start_perf_capture(perf)
         topics = self.cfg['topics']
         self.topics = topics
 
@@ -784,6 +787,18 @@ class ProgramManager(Node):
             self._mlog.write(line + '\n')
         except ValueError:
             pass
+
+    def _start_perf_capture(self, entries):
+        """CPU / GPU / RAM captures for the whole run (program_manager.yaml modes.<mode>
+        .perf_capture): each writes <log dir>/<name>.txt, copied to the laptop on close."""
+        if not entries:
+            return
+        self.sup.kill_stale([str(c['stale']) for c in entries if c.get('stale')])
+        for c in entries:
+            name = str(c.get('name', 'perf'))
+            ok, msg = self.sup.start(name, str(c['cmd']))
+            if not ok:
+                self._log_line(f'{name}: not started ({msg})')
 
     def shutdown(self):
         """Halt the robot and close every script (Ctrl+C, or after X)."""

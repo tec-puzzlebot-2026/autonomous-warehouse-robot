@@ -34,6 +34,7 @@ import shlex
 import shutil
 import signal
 import socket
+import subprocess
 import threading
 import time
 
@@ -260,7 +261,102 @@ class HostManager:
         for line in self.sup.report():
             self._log(line)
         self._log(f'Logs: {self.log_dir}')
+        self.fetch_robot_logs()
         self.sup.close()
+
+    # ── robot logs -> this PC ────────────────────────────────────────────
+    def fetch_logs_commands(self):
+        """[(remote dir, shell command)] that copy the robot's logs here ([] = off).
+
+        rsync when both sides have it (only new files travel); otherwise the newest
+        `keep` entries of the folder as a tar stream over ssh.
+        """
+        r = self.robot
+        f = r.get('fetch_logs') or {}
+        ssh = str(r.get('ssh', '') or '')
+        if not f.get('enabled', False) or not ssh:
+            return []
+        local = os.path.expanduser(str(f.get('local_dir', '~/robot_logs')))
+        keep = int(f.get('keep', 5))
+        opts = '-o ConnectTimeout=5 -o BatchMode=yes -o ServerAliveInterval=5'
+        host = shlex.quote(ssh)
+        out = []
+        for remote in [str(p).strip() for p in (f.get('remote_dirs') or [])]:
+            if not remote:
+                continue
+            # ssh and rsync start in the remote home: "~/x" -> "x"
+            rel = remote[2:] if remote.startswith('~/') else remote
+            name = os.path.basename(rel.rstrip('/')) or 'logs'
+            dest = shlex.quote(os.path.join(local, name))
+            have = f'ssh {opts} {host} {shlex.quote("test -d " + shlex.quote(rel))}'
+            rsync = (f'rsync -a --timeout=30 -e "ssh {opts}" '
+                     f'{host}:{shlex.quote(rel + "/")} {dest}/')
+            tar_remote = (f'cd {shlex.quote(rel)} && ls -1t | head -n {keep} '
+                          f'| tr "\\n" "\\0" | xargs -0 -r tar -cf - --')
+            tar = f'ssh {opts} {host} {shlex.quote(tar_remote)} | tar -xf - -C {dest}'
+            cmd = (f'{have} || exit 3; mkdir -p {dest} && '
+                   f'if command -v rsync >/dev/null && ssh {opts} {host} '
+                   f'"command -v rsync" >/dev/null 2>&1; then {rsync}; else {tar}; fi')
+            out.append((remote, cmd))
+        return out
+
+    def fetch_robot_logs(self):
+        """Copy the robot's logs to this PC (host_manager.yaml robot.<mode>.fetch_logs)."""
+        cmds = self.fetch_logs_commands()
+        if not cmds:
+            return
+        f = self.robot.get('fetch_logs') or {}
+        local = os.path.expanduser(str(f.get('local_dir', '~/robot_logs')))
+        wait = float(f.get('wait_s', 3.0))
+        if wait > 0:                 # the Program Manager writes its report on the way out
+            time.sleep(wait)
+        self._log(f'Copying the robot logs to {local} ...')
+        timeout = float(f.get('timeout_s', 120.0))
+        copied = 0
+        for remote, cmd in cmds:
+            try:
+                res = subprocess.run(['bash', '-c', cmd], capture_output=True, text=True,
+                                     timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self._log(f'  {remote}: timed out (robot off or Wi-Fi down?)')
+                continue
+            if res.returncode == 0:
+                copied += 1
+                self._log(f'  {remote} -> {os.path.join(local, os.path.basename(remote.rstrip("/")))}')
+            elif res.returncode == 3:
+                self._log(f'  {remote}: not on the robot (skipped)')
+            else:
+                text = (res.stderr or res.stdout or '').strip()
+                err = text.splitlines()[-2:]
+                self._log(f'  {remote}: copy failed (code {res.returncode}) '
+                          + ' | '.join(err))
+                if 'Permission denied' in text or 'Host key verification' in text:
+                    self._log('  ssh needs a key (no password prompt here): run once  '
+                              f'ssh-copy-id {self.robot.get("ssh")}')
+        if copied == 0:
+            self._log('Robot logs: nothing copied. Try again with:  '
+                      f'ros2 run main_ros fetch_robot_logs --mode {self.mode}')
+
+
+def fetch_main(args=None):
+    """`ros2 run main_ros fetch_robot_logs`: copy the robot's logs now (no windows)."""
+    ap = argparse.ArgumentParser(description="Copy the robot's logs to this PC")
+    ap.add_argument('--mode', default='real', choices=['sim', 'real'])
+    ap.add_argument('--config-file', default='')
+    opts, _unknown = ap.parse_known_args(args)
+    config_file = opts.config_file or os.path.join(find_config_dir(), 'host_manager.yaml')
+    with open(config_file) as f:
+        cfg = yaml.safe_load(f)
+    robot = (cfg.get('robot') or {}).get(opts.mode) or {}
+    fetch = dict(robot.get('fetch_logs') or {}, enabled=True, wait_s=0)
+    holder = HostManager.__new__(HostManager)       # only the copy: no log dir, no windows
+    holder.mode, holder.robot = opts.mode, dict(robot, fetch_logs=fetch)
+    holder._log = lambda text: print(text, flush=True)
+    if not holder.fetch_logs_commands():
+        print(f'robot.{opts.mode}: no ssh or no fetch_logs.remote_dirs in {config_file}')
+        return 1
+    holder.fetch_robot_logs()
+    return 0
 
 
 def main(args=None):

@@ -64,6 +64,14 @@ modes:
     use_sim_time: false
     maps_dir: ~/maps
     log_root: ""            # "" = main_ros/logs
+    # Started with the Program Manager, stopped at shutdown: <log dir>/<name>.txt, copied
+    # to the laptop on close (host_manager.yaml fetch_logs). [] = none.
+    perf_capture:
+      - name: perf_tegrastats   # RAM, swap, CPU per core, GPU (GR3D), temperatures, 1 s
+        cmd: "tegrastats --interval 1000 | while IFS= read -r l; do printf '%(%T)T %s\\n' -1 \"$l\"; done"
+        stale: 'tegrastats --interval 1000'
+      - name: perf_top          # the 25 busiest processes every 3 s (CPU %, RES)
+        cmd: "while true; do printf '=== %(%T)T\\n' -1; top -b -n1 -o %CPU -w 160 | sed -n '7,32p'; sleep 3; done"
     placeholders:
       scan_raw: /laser_scan                 # RPLidar (sllidar_ros2, started by robot_bringup)
       cmd_vel_in: /cmd_vel_in               # through the velocity relay (limits, timeout)

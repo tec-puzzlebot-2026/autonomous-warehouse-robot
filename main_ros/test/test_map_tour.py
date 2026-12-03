@@ -178,10 +178,44 @@ def test_plan_gives_the_goals_without_driving_and_start_shows_them():
 def test_several_smaller_loops_then_one_round_everything():
     from main_ros.restock.loop_tour import LoopConfig, plan_loops
     grid = RW.make_world()
-    goals, info = plan_loops(grid, (0.6, 0.6, 0.0), LoopConfig(loop_size=1.6))
+    goals, info = plan_loops(grid, (0.6, 0.6, 0.0), LoopConfig(layout='sectors',
+                                                               loop_size=1.6))
     assert info['sector_loops'] >= 3 and info['loops'] >= info['sector_loops'] + 1
-    one, info1 = plan_loops(grid, (0.6, 0.6, 0.0), LoopConfig(loop_size=0))
+    one, info1 = plan_loops(grid, (0.6, 0.6, 0.0), LoopConfig(layout='sectors', loop_size=0))
     assert info1['sector_loops'] == 0 and info1['loops'] >= 1
+
+
+def test_smart_layout_few_waypoints_one_continuous_drive():
+    from main_ros.restock.loop_tour import LoopConfig, plan_loops
+    grid = RW.make_world()
+    start = (0.6, 0.6, 0.0)
+    smart, info = plan_loops(grid, start, LoopConfig())
+    old, _ = plan_loops(grid, start, LoopConfig(layout='sectors'))
+    assert info['layout'] == 'smart' and info['sector_loops'] == 0
+    assert info['inner_loops'] >= 1 and info['loops'] == 1 + info['inner_loops']
+    assert len(smart) * 2 <= len(old)                      # far fewer waypoints
+
+    def drive(goals):
+        return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(goals, goals[1:]))
+    assert drive(smart) * 1.5 < drive(old)                 # far less driving
+    assert smart[0][:2] == smart[-1][:2]                   # the outer loop is closed
+    steps = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(smart, smart[1:])]
+    assert max(steps) <= 1.5 + 0.06                        # max_step (+ one cell)
+    # no back and forth: never straight back toward the waypoint before last
+    for a, b, c in zip(smart, smart[1:], smart[2:]):
+        if math.hypot(c[0] - a[0], c[1] - a[1]) < 0.05:
+            assert False, f'back and forth at {b}'
+
+
+def test_a_waypoint_already_driven_past_is_not_driven_back_to():
+    p = Ports()
+    tour = MapTour(p, TourSettings(pass_radius=0.35))
+    tour.goals = [(1.0, 0.0, 0.0), (2.0, 0.0, 0.0), (3.0, 0.0, 0.0)]
+    tour.idx = 0
+    p.pose = [1.5, 0.05, 0.0]                              # 0.5 m beyond goal 1
+    assert tour._passed(0.0)
+    p.pose = [0.5, 0.05, 0.0]                              # 0.5 m before it: not yet
+    assert not tour._passed(0.0)
 
 
 class MovingPorts(Ports):

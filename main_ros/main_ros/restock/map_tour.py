@@ -4,10 +4,13 @@ map_tour.py — stage 2: drive around the saved map to improve it (no ROS)
 After the exploration (stage 1) the robot knows the arena roughly. This tour drives
 it round the map in closed LOOPS (restock/loop_tour.py) while Planisferio keeps
 mapping and the landmark mapper places every ArUco marker and company logo it sees
-on the map: one loop round the whole arena along the walls, then one loop round
-every obstacle (or row of racks), each ending where it began, then back to the
-start. Coming back to places mapped long before is what lets Planisferio close
+on the map: one loop round the whole arena along the walls, with a detour round
+every obstacle (or row of racks) where the loop passes nearest to it, then back to
+the start. Coming back to places mapped in stage 1 is what lets Planisferio close
 loops and straighten the map; with passes: 2 it does everything twice.
+
+A waypoint the robot has already driven past (it is beyond it, on the way to the
+next one) counts as reached: it never turns back for it.
 
 On the outer loop the robot turns to face the wall at every stop (face_walls), so
 the camera sees the markers and logos on the walls.
@@ -47,6 +50,10 @@ class TourSettings:
     face_walls: bool = False          # outer loop: face the nearest wall at every stop
     inner_loops: bool = True          # also loop round the obstacles in the arena
     robot_radius: float = 0.15        # m, the loops only run where the robot fits
+    layout: str = 'smart'             # smart: outer loop + obstacle detours; sectors: old tour
+    simplify: float = 0.20            # m, smart: how far the polygon may cut the contour
+    max_step: float = 1.5             # m, smart: longest stretch between two waypoints
+    min_step: float = 0.4             # m, smart: closer waypoints are merged
     pass_radius: float = 0.35         # m, this close to a waypoint: on to the next (0 = stop)
     stall_s: float = 6.0              # s at a goal Sendero does not finish: count it reached
     nav_timeout_s: float = 60.0
@@ -67,7 +74,9 @@ class MapTour:
                                    spacing=self.s.spacing, loop_size=self.s.loop_size,
                                    outer_loop=self.s.outer_loop, face_walls=self.s.face_walls,
                                    inner_loops=self.s.inner_loops,
-                                   robot_radius=self.s.robot_radius)
+                                   robot_radius=self.s.robot_radius,
+                                   layout=self.s.layout, simplify=self.s.simplify,
+                                   max_step=self.s.max_step, min_step=self.s.min_step)
         self.near_since = None            # first time near the current goal
         self.goals = []                   # [(x, y, theta)] in visiting order, all passes
         self.idx = 0
@@ -192,6 +201,12 @@ class MapTour:
         last = self.idx == len(self.goals) - 1
         if self.s.pass_radius > 0 and not last and d <= self.s.pass_radius:
             return True
+        if self.s.pass_radius > 0 and not last and d <= 2.0 * self.s.pass_radius:
+            # already beyond it (on the way to the next one): never turn back for it
+            n = self.goals[self.idx + 1]
+            ux, uy = n[0] - g[0], n[1] - g[1]
+            if (pose[0] - g[0]) * ux + (pose[1] - g[1]) * uy > 0.0:
+                return True
         near = d <= max(self.s.pass_radius, 0.25)
         if not near:
             self.near_since = None

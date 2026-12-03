@@ -33,6 +33,11 @@ One run, four stages; after each one the monitor waits for a key (S next, K skip
       ros2 launch main_ros main.launch.py mode:=sim map:=restock start_pose:=origin \
           deliver_only:=walnut autostart:=true
 
+    Real robot, stage 4 only (robot back where mapping began; on the Jetson):
+      main_ros/scripts/jetson/restock_debug.sh [mission folder | restock | latest] [company]
+      = ros2 launch main_ros main.launch.py mode:=real map:=restock start_pose:=origin \
+            restock_only:=true autostart:=true
+
 The monitor is opened on the host PC by host.launch.py.
 Ctrl+C here halts the robot and closes every script. X in the monitor does
 the same and then ends this launch (exit_on_stop in program_manager.yaml).

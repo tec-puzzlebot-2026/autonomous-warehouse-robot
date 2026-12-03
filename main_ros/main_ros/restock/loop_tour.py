@@ -1,26 +1,34 @@
 """
-loop_tour.py — stage 2's drive: many small closed loops, then one round everything (no ROS)
-==========================================================================================
+loop_tour.py — stage 2's drive: as few closed loops and waypoints as the map needs (no ROS)
+=============================================================================================
 Planisferio straightens a map when the robot comes back to a place it mapped long
-before (a loop closure). So the map tour is made of closed LOOPS, nothing else:
+before (a loop closure). In stage 2 the whole arena was already mapped in stage 1,
+so ANY place the robot drives past again closes loops: what matters is to pass every
+part of the arena once, along the walls (the camera sees the markers and logos),
+and round every obstacle, in one continuous drive with no back and forth.
 
-  1. Sector loops: the arena is cut across its long side into sectors about
-     loop_size m long; the robot drives one closed loop round each sector, one
-     after the other. Neighbouring loops run along the same cut line (in opposite
-     directions), so every new loop comes back over ground the previous one mapped:
-     one loop closure per sector, plus one when each loop closes on itself.
-  2. One loop round every obstacle (or group of obstacles closer together than
-     2 x ring_clearance, e.g. a row of racks), right after the sector it is in.
-  3. The big loop round the whole arena (outer_loop), which ties the sectors
-     together, and back to the start.
+layout: smart (default)
+  1. The outer loop: the contour of "the floor at least ring_clearance from anything",
+     so it follows the arena's real shape, straightened into a polygon (simplify m):
+     a waypoint at each corner, plus one every max_step m on long straight sides.
+  2. A loop round every obstacle (or group of obstacles closer together than
+     2 x ring_clearance, e.g. a row of racks), driven as a DETOUR from the point of
+     the outer loop nearest to it: the robot goes round it and carries on along the
+     outer loop from where it left it. No crossing the arena to reach it later.
+  3. The outer loop starts at its corner nearest the robot and ends there.
+  With a 5 x 4 m arena that is about a dozen waypoints instead of about fifty.
 
-The loops are contours of "the floor at least ring_clearance from anything" of the
-robot's part of the map, so they follow the arena's real shape. If a narrow passage
-splits that floor at ring_clearance, the clearance is lowered (5 cm steps) until it
-is one piece. Waypoints every spacing m, each facing along the loop, so the robot
-drives on smoothly (the map tour passes through them, map_tour.py); with
-face_walls the outer-loop waypoints face the nearest wall instead (the robot turns
-at every stop: slower).
+layout: sectors (the old tour)
+  The arena cut across its long side into sectors about loop_size m long, one loop
+  round each sector (neighbouring loops share the cut line), a loop round every
+  obstacle, then the big loop round everything: many more loop closures, but many
+  more waypoints and much driving back over the same ground.
+
+If a narrow passage splits the floor at ring_clearance, the clearance is lowered
+(5 cm steps) until it is one piece. Each waypoint faces the next one, so the robot
+drives on smoothly (the map tour passes through them, map_tour.py); with face_walls
+the outer-loop waypoints face the nearest wall instead (the robot turns at every
+stop: slower).
 
     goals, info = plan_loops(grid, start, LoopConfig())
 """
@@ -43,6 +51,10 @@ class LoopConfig:
     inner_loops: bool = True          # also loop round the obstacles inside the arena
     robot_radius: float = 0.15
     clearance_margin: float = 0.02
+    layout: str = 'smart'             # smart: outer loop + obstacle detours; sectors: old tour
+    simplify: float = 0.20            # m, smart: largest gap between the polygon and the contour
+    max_step: float = 1.5             # m, smart: longest stretch between two waypoints
+    min_step: float = 0.4             # m, smart: waypoints closer than this are merged
 
 
 def _contours(mask):
@@ -214,6 +226,13 @@ def _rectangle(x0, x1, y0, y1, spacing):
 def plan_loops(grid, start, cfg=None):
     """The tour's goals in order, and a summary dict (loops, length)."""
     cfg = cfg or LoopConfig()
+    if str(cfg.layout).strip().lower() != 'sectors':
+        return plan_smart(grid, start, cfg)
+    return plan_sectors(grid, start, cfg)
+
+
+def plan_sectors(grid, start, cfg):
+    """The old tour: sector loops, obstacle loops, the big loop (layout: sectors)."""
     trav = grid.traversable(cfg.robot_radius, cfg.clearance_margin)
     reach = np.isfinite(grid.path_lengths(start[:2], trav))
     if not reach.any():                       # the start cell itself is not drivable
@@ -296,4 +315,105 @@ def plan_loops(grid, start, cfg=None):
                 sector_loops=sum(1 for lp in loops if lp[0] == 'sector'),
                 inner_loops=sum(1 for lp in loops if lp[0] == 'inner'),
                 length_m=round(sum(lp[2] for lp in loops), 2))
+    return goals, info
+
+
+# =============================================================================
+# layout: smart
+# =============================================================================
+def _polygon(grid, contour, cfg, ring):
+    """A contour as a counter-clockwise polygon of waypoints (Nx2 world, open): its
+    corners, plus points on sides longer than max_step; none closer than min_step."""
+    import cv2
+    # never cut a corner by more than half the room between the loop and the robot
+    eps_m = max(grid.res, min(float(cfg.simplify), 0.5 * max(ring - cfg.robot_radius, 0.0)))
+    simple = cv2.approxPolyDP(contour.reshape(-1, 1, 2).astype(np.int32),
+                              max(1.0, eps_m / grid.res), True).reshape(-1, 2)
+    if len(simple) < 3:
+        simple = contour
+    xy = _to_world(grid, simple)
+    if _signed_area(xy) < 0:
+        xy = xy[::-1]
+    out = []
+    n = len(xy)
+    for k in range(n):
+        a, b = xy[k], xy[(k + 1) % n]
+        seg = float(np.hypot(*(b - a)))
+        parts = max(1, int(math.ceil(seg / max(cfg.max_step, 0.2) - 1e-9)))
+        for j in range(parts):
+            out.append(a + (b - a) * (j / parts))
+    pts = []                                   # merge points closer than min_step
+    for p in out:
+        if pts and math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) < cfg.min_step:
+            continue
+        pts.append(p)
+    while len(pts) > 3 and math.hypot(pts[0][0] - pts[-1][0],
+                                      pts[0][1] - pts[-1][1]) < cfg.min_step:
+        pts.pop()
+    pts = np.array(pts, dtype=float)
+    length = float(np.sum(np.hypot(*(np.roll(pts, -1, axis=0) - pts).T))) if len(pts) else 0.0
+    return pts, length
+
+
+def _nearest(pts, xy):
+    return int(np.argmin(np.hypot(pts[:, 0] - xy[0], pts[:, 1] - xy[1])))
+
+
+def plan_smart(grid, start, cfg):
+    """The outer loop with a detour round each obstacle where the loop passes
+    nearest to it: one continuous drive (layout: smart)."""
+    import cv2
+    trav = grid.traversable(cfg.robot_radius, cfg.clearance_margin)
+    reach = np.isfinite(grid.path_lengths(start[:2], trav))
+    if not reach.any():
+        reach = trav
+    clear = grid.clearance(treat_unknown_as_obstacle=True)
+    ring, mask = _pick_ring(reach, clear, cfg)
+    info = {'loops': 0, 'sector_loops': 0, 'inner_loops': 0, 'length_m': 0.0,
+            'ring_clearance': round(ring, 2), 'layout': 'smart'}
+    if not mask.any():
+        return [], info
+    mask = _start_component(mask, grid, start)
+    found = _contours(mask)
+    outers = [c for c, p in found if p < 0 and len(c) >= 3]
+    if not outers:
+        return [], info
+    outer_c = max(outers, key=lambda c: abs(cv2.contourArea(c.reshape(-1, 1, 2)
+                                                             .astype(np.int32))))
+    outer, outer_len = _polygon(grid, outer_c, cfg, ring)
+    if len(outer) < 3 or outer_len < cfg.min_loop_length:
+        return [], info
+
+    holes = []
+    if cfg.inner_loops:
+        for c, p in found:
+            if p >= 0 and len(c) >= 3:
+                hp, hl = _polygon(grid, c, cfg, ring)
+                if len(hp) >= 3 and hl >= cfg.min_loop_length:
+                    holes.append((hp, hl))
+
+    # the outer loop from its waypoint nearest the robot, counter-clockwise
+    k0 = _nearest(outer, start[:2])
+    outer = np.roll(outer, -k0, axis=0)
+    outer_poses = _loop_poses(outer)
+    if cfg.face_walls:
+        outer_poses = _face_nearest_wall(grid, outer_poses, ring + 0.5)
+
+    # each obstacle: a detour from the outer waypoint nearest to it
+    detours = {}
+    for hp, hl in holes:
+        dist = np.hypot(outer[:, None, 0] - hp[None, :, 0], outer[:, None, 1] - hp[None, :, 1])
+        i, j = np.unravel_index(int(np.argmin(dist)), dist.shape)
+        loop = _loop_poses(np.roll(hp, -int(j), axis=0))
+        loop.append(loop[0])                     # round it: back where it began
+        detours.setdefault(int(i), []).append((float(dist[i, j]), loop))
+
+    goals = []
+    for i, pose in enumerate(outer_poses):
+        goals.append(pose)
+        for _d, loop in sorted(detours.get(i, []), key=lambda t: t[0]):
+            goals.extend(loop)
+    goals.append(outer_poses[0])                 # the outer loop closed
+    info.update(loops=1 + len(holes), inner_loops=len(holes),
+                length_m=round(outer_len + sum(hl for _h, hl in holes), 2))
     return goals, info

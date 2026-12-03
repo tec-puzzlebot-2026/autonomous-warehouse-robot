@@ -29,6 +29,7 @@ Parameters  image_topic, max_age_s, aruco_names, max_rate_hz, jpeg_quality (defa
 """
 # Author: Raymundo Gomez
 
+import array
 import json
 import time
 
@@ -144,7 +145,9 @@ class VisionOverlay(Node):
                 self.pub_jpeg.get_subscription_count() == 0:
             return
         now = time.monotonic()
-        if self.min_period and now - self.last_t < self.min_period:
+        # 25 % slack: a 15 fps camera with max_rate_hz 15 has frames 60-75 ms apart;
+        # a strict 66.7 ms limit dropped every other one (about 8 fps in Foxglove).
+        if self.min_period and now - self.last_t < 0.75 * self.min_period:
             return
         self.last_t = now
         self.on_image(deserialize_message(raw, Image))
@@ -223,7 +226,8 @@ class VisionOverlay(Node):
             ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
             if ok:
                 m = CompressedImage()
-                m.header, m.format, m.data = msg.header, 'jpeg', buf.tobytes()
+                m.header, m.format = msg.header, 'jpeg'
+                m.data = array.array('B', buf.tobytes())   # fast path (bytes: checked per byte)
                 self.pub_jpeg.publish(m)
 
 
