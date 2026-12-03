@@ -15,9 +15,12 @@ the camera sees the markers and logos on the walls.
 At each waypoint the robot stops for dwell_s: the landmark mapper only uses
 sightings taken while the robot stands still (sharp images, a settled pose).
 
+The logo detector runs for the whole tour (the landmark mapper needs its sightings to
+place the docks); the restocking ports would otherwise keep it switched off.
+
 Ports (restock_ports.RestockPorts on the robot, a fake in the tests):
     now(), log(text), navigate(pose, profile) -> handle, cancel_motion(),
-    clear_costmaps(), slam_pose(), landmarks()
+    clear_costmaps(), slam_pose(), landmarks(), optional enable(stream, on)
     handle: done(), result() -> (ok, msg), cancel()
 """
 # Author: Raymundo Gomez
@@ -101,6 +104,7 @@ class MapTour:
             return
         self.goals = goals
         self.idx = 0
+        self._logos(True)
         show = getattr(self.p, 'show_route', None)
         if show:
             show(self.goals, 'map_tour')
@@ -232,7 +236,14 @@ class MapTour:
         m, lg = len(lm.get('markers', [])), len(lm.get('logos', []))
         return f' · {m} ArUco, {lg} logos so far' if lm else ''
 
+    def _logos(self, on):
+        """Logo detector on during the tour: the docks are placed from its sightings."""
+        enable = getattr(self.p, 'enable', None)
+        if enable:
+            enable('logos', on)
+
     def _finish(self, outcome):
+        self._logos(False)
         self.done = True
         self.outcome = outcome
         self.detail = 'Map tour finished: ' + outcome

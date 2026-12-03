@@ -234,3 +234,22 @@ def test_drives_through_waypoints_and_never_hangs_at_one():
         p.t = round(p.t + 0.1, 3)
     assert tour.done and tour.skipped == 0
     assert any('without Sendero finishing' in line for line in p.logs)
+
+
+def test_logo_detector_runs_for_the_whole_tour():
+    """The landmark mapper places the docks from the logo detector: on at the start,
+    off once the tour ends (the restocking ports keep it off otherwise)."""
+    class LogoPorts(Ports):
+        def __init__(self):
+            super().__init__()
+            self.switches = []
+
+        def enable(self, stream, on):
+            self.switches.append((stream, on))
+
+    p = LogoPorts()
+    tour = MapTour(p, TourSettings(dwell_s=0.2))
+    tour.start(RW.make_world())
+    assert p.switches == [('logos', True)]
+    tour.finish_early()
+    assert p.switches[-1] == ('logos', False)

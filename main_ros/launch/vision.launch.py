@@ -57,7 +57,7 @@ def generate_launch_description():
                               description='cpp: threads for colour + rectification'),
         DeclareLaunchArgument('jpeg_quality', default_value='60',
                               description='cpp: /camera/image_rect/compressed quality (1-100)'),
-        DeclareLaunchArgument('compressed_rate_hz', default_value='5.0',
+        DeclareLaunchArgument('compressed_rate_hz', default_value='15.0',
                               description='cpp: max rate of /camera/image_rect/compressed'),
         DeclareLaunchArgument('calib_dir', default_value=DEFAULT_CAMERA_CALIB_DIR),
         DeclareLaunchArgument('rectifier', default_value='opencv',

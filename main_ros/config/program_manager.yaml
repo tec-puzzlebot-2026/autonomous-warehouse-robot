@@ -346,7 +346,7 @@ steps:
   - name: vision_overlay
     stage: quality
     critical: false
-    cmd: "ros2 run main_ros vision_overlay --ros-args -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
+    cmd: "ros2 run main_ros vision_overlay --ros-args -p image_topic:={image_topic} -p max_rate_hz:=15.0 -p use_sim_time:={use_sim_time}"
     ready:
       - node: /vision_overlay
     timeout_s: 30
@@ -409,7 +409,7 @@ steps:
     cmd: "ros2 run main_ros qr_reader --ros-args -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
     ready:
       - node: /qr_reader
-    timeout_s: 20
+    timeout_s: 60                # 20 s was too short on the Nano with vision loaded
 
   # The forklift teammate's PickBox / SetDownBox server. Until it exists, the
   # placeholder answers after a few seconds (failures can be injected to test).
