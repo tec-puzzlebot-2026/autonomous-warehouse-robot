@@ -11,15 +11,16 @@ fighting over it. Topics, node names and ~/enable switches are exactly those of 
 separate executables, so nothing else in the system notices the difference.
 
     ros2 run main_ros vision_gpu \\
-        logo_detector:model:=/path/logos_yolo11n.engine logo_detector:max_rate_hz:=2.0 \\
-        box_far:model:=/path/boxes_seg_v1.engine box_far:enabled:=false \\
-        box_target:model:=/path/boxes_seg_v2.engine box_target:min_conf:=0.45 \\
-        all:image_topic:=/camera/image_rect all:use_sim_time:=false
+        logo_detector.model=/path/logos_yolo11n.engine logo_detector.max_rate_hz=2.0 \\
+        box_far.model=/path/boxes_seg_v1.engine box_far.enabled=false \\
+        box_target.model=/path/boxes_seg_v2.engine box_target.min_conf=0.45 \\
+        all.image_topic=/camera/image_rect all.use_sim_time=false
 
-Arguments are  <node>:<parameter>:=<value>  (the value is read as YAML, like ros2's -p:
-write 5.0, not 5, for a float parameter) and  all:<parameter>:=<value>  for every node.
+Arguments are  <node>.<parameter>=<value>  (the value is read as YAML, like ros2's -p:
+write 5.0, not 5, for a float parameter) and  all.<parameter>=<value>  for every node.
+(No ':=': ROS would take such words for old-style name remaps.)
 A node named logo* runs the logo detector, any other name the box detector
-(box_target_node.py); <node>:kind:=logo|box overrides that.
+(box_target_node.py); <node>.kind=logo|box overrides that.
 
 If any model fails to load the whole process exits with an error, so the Program
 Manager reports it at bring-up instead of a detector silently missing for the mission.
@@ -32,20 +33,22 @@ import yaml
 
 
 def parse_args(argv):
-    """['box_far:model:=a.engine', 'all:use_sim_time:=false'] ->
+    """['box_far.model=a.engine', 'all.use_sim_time=false'] ->
     {'box_far': {'model': 'a.engine', 'use_sim_time': False}} (node order kept)."""
     nodes, common = {}, {}
     for tok in argv:
-        left, sep, value = tok.partition(':=')
-        node, colon, key = left.partition(':')
-        if not sep or not colon or not node or not key:
-            raise ValueError(f'"{tok}" is not <node>:<parameter>:=<value>')
+        if ':=' in tok:
+            raise ValueError(f'"{tok}": write <node>.<parameter>=<value> (no ":=")')
+        left, sep, value = tok.partition('=')
+        node, dot, key = left.partition('.')
+        if not sep or not dot or not node or not key:
+            raise ValueError(f'"{tok}" is not <node>.<parameter>=<value>')
         val = yaml.safe_load(value) if value.strip() else ''
         if val is None:
             val = ''
         (common if node == 'all' else nodes.setdefault(node, {}))[key] = val
     if not nodes:
-        raise ValueError('no detector given (e.g. box_far:model:=/path/model.engine)')
+        raise ValueError('no detector given (e.g. box_far.model=/path/model.engine)')
     for params in nodes.values():
         for key, val in common.items():
             params.setdefault(key, val)

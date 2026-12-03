@@ -6,8 +6,9 @@
 #   main_ros/scripts/jetson/build_engines.sh                      # every model
 #   main_ros/scripts/jetson/build_engines.sh logos_yolo11n.onnx   # just one
 #
-# ~3-10 min per model on a Nano. Close the robot stack first (RAM).
-# Environment: MODELS_DIR (default main_ros/main_ros/vision/models),
+# 5-10 min per model on a Nano, with a running timer; close the robot stack first (RAM).
+# An engine newer than its .onnx is kept (already built from it); FORCE=1 rebuilds anyway.
+# Environment: MODELS_DIR (default main_ros/main_ros/vision/models), FORCE (default 0),
 #              WORKSPACE_MB (default 256), TACTICS (default -CUBLAS,-CUBLAS_LT,-CUDNN:
 #              TensorRT's own kernels only, so cuBLAS and cuDNN need not be loaded at run
 #              time - a lot of RAM on a 2 GB board; set TACTICS= to allow them).
@@ -29,12 +30,27 @@ fi
 
 cd "$MODELS"
 if [ $# -gt 0 ]; then MODELS_LIST=("$@"); else MODELS_LIST=(*.onnx); fi
+pid=""
+trap '[ -n "$pid" ] && kill "$pid" 2>/dev/null; rm -f ./*.engine.tmp; echo; echo "interrupted"; exit 130' INT TERM
 for onnx in "${MODELS_LIST[@]}"; do
     engine="${onnx%.onnx}.engine"
+    if [ "${FORCE:-0}" != 1 ] && [ -f "$engine" ] && [ "$engine" -nt "$onnx" ]; then
+        echo "=== $engine is newer than $onnx: kept (FORCE=1 to rebuild)"
+        continue
+    fi
     echo "=== $onnx -> $engine"
     args=(--onnx="$onnx" --saveEngine="$engine.tmp" --fp16 --workspace="$WORKSPACE_MB" --duration=3)
     [ -n "$TACTICS" ] && args+=(--tacticSources="$TACTICS")
-    if "$TRTEXEC" "${args[@]}" > "$engine.log" 2>&1; then
+    "$TRTEXEC" "${args[@]}" > "$engine.log" 2>&1 &
+    pid=$!
+    start=$SECONDS
+    while kill -0 "$pid" 2>/dev/null; do
+        t=$((SECONDS - start))
+        printf '\r    building (TensorRT is timing kernels)... %dm%02ds' $((t / 60)) $((t % 60))
+        sleep 5
+    done
+    echo
+    if wait "$pid"; then
         mv "$engine.tmp" "$engine"
         grep -E "GPU Compute Time|Throughput" "$engine.log" | head -n 2 || true
         echo "    ok ($(du -h "$engine" | cut -f1)); full log: $MODELS/$engine.log"

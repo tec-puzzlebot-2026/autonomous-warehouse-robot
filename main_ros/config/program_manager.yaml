@@ -333,7 +333,7 @@ steps:
   - name: vision_gpu
     modes: [real]
     stage: quality
-    cmd: "ros2 run main_ros vision_gpu logo_detector:model:={logo_model} logo_detector:max_rate_hz:=2.0 logo_detector:references:={logo_references} box_far:model:={box_far_model} box_far:settings:={config_dir}/box_far.yaml box_far:enabled:=false box_far:max_rate_hz:=5.0 box_target:model:={box_near_model} box_target:enabled:=false box_target:min_conf:=0.45 box_target:low_conf:=0.20 box_target:min_color_fraction:=0.15 all:image_topic:={image_topic} all:use_sim_time:={use_sim_time}"
+    cmd: "ros2 run main_ros vision_gpu logo_detector.model={logo_model} logo_detector.max_rate_hz=2.0 logo_detector.references={logo_references} box_far.model={box_far_model} box_far.settings={config_dir}/box_far.yaml box_far.enabled=false box_far.max_rate_hz=5.0 box_target.model={box_near_model} box_target.enabled=false box_target.min_conf=0.45 box_target.low_conf=0.20 box_target.min_color_fraction=0.15 all.image_topic={image_topic} all.use_sim_time={use_sim_time}"
     ready:
       - message: /logo_detector/status
       - message: /box_far/status
