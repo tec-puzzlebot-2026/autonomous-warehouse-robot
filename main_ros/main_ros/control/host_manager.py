@@ -63,6 +63,67 @@ def parse_ws_url(url):
     return host, int(port or 8765)
 
 
+ADDRESS_CACHE = os.path.expanduser('~/.cache/team_zero/robot_address')
+
+
+def _resolve(host, tries, wait):
+    """IPv4 address of `host` ('' if it does not resolve in `tries` attempts)."""
+    for k in range(max(1, tries)):
+        try:
+            return socket.getaddrinfo(host, 22, socket.AF_INET)[0][4][0]
+        except (socket.gaierror, OSError):
+            if k + 1 < tries:
+                time.sleep(wait)
+    return ''
+
+
+def pin_robot_address(robot, log=print):
+    """robot['ssh'] = user@<IP> for the whole session.
+
+    "jetson.local" (mDNS) often fails to resolve for a while on phone hotspots, and
+    every ssh (monitor, log copy) then fails. It is resolved once here (a few tries),
+    and the IP is used from then on; if it does not resolve at all, the last IP that
+    worked (~/.cache/team_zero/robot_address) is tried. Plain IPs / non-.local names:
+    unchanged.
+    """
+    ssh = str(robot.get('ssh', '') or '')
+    user, _, host = ssh.rpartition('@')
+    if not host or not host.endswith('.local'):
+        return
+    ip = _resolve(host, int(robot.get('resolve_tries', 10)), 1.0)
+    cache = {}
+    try:
+        with open(ADDRESS_CACHE) as f:
+            cache = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError):
+        pass
+    if ip:
+        cache[host] = ip
+        try:
+            os.makedirs(os.path.dirname(ADDRESS_CACHE), exist_ok=True)
+            with open(ADDRESS_CACHE, 'w') as f:
+                yaml.safe_dump(cache, f)
+        except OSError:
+            pass
+        log(f'robot {host} -> {ip}')
+    else:
+        ip = str(cache.get(host, '') or '')
+        if not ip:
+            log(f'WARNING: {host} does not resolve (mDNS) and no earlier address is '
+                'known: ssh will keep trying the name')
+            return
+        log(f'WARNING: {host} does not resolve right now (mDNS); using its last '
+            f'address {ip}')
+    robot['ssh_name'] = ssh
+    robot['ssh'] = f'{user}@{ip}' if user else ip
+
+
+# ssh to the robot: new IPs are accepted (the robot's key, not a stranger's: it is
+# the address mDNS just gave for the robot), dead links noticed in 15 s
+SSH_OPTS = ['-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=3',
+            '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=8']
+
+
 class HostManager:
     """Opens the monitor window and Foxglove; reports the robot link."""
 
@@ -77,7 +138,7 @@ class HostManager:
         config_file = config_file or os.path.join(find_config_dir(), 'host_manager.yaml')
         with open(config_file) as f:
             self.cfg = yaml.safe_load(f)
-        self.robot = (self.cfg.get('robot') or {}).get(mode) or {}
+        self.robot = dict((self.cfg.get('robot') or {}).get(mode) or {})
         self.log_dir = run_log_dir(f'host_manager_{mode}',
                                    str(self.cfg.get('log_root', '') or ''))
         self._mlog = open(os.path.join(self.log_dir, 'manager.txt'), 'a', buffering=1)
@@ -86,6 +147,7 @@ class HostManager:
         self._link = None
         self._reported_exit = set()
 
+        pin_robot_address(self.robot, self._log)
         self._log('=' * 64)
         self._log(f'Host manager — {mode.upper()} mode, visualization: {visualization}')
         self._log(f'config: {config_file}')
@@ -163,9 +225,8 @@ class HostManager:
             cmd = f'bash -c {shlex.quote(run)}'
         ssh = str(r.get('ssh', '') or '')
         if ssh:
-            return ' '.join(['ssh', '-t', '-o', 'ServerAliveInterval=5',
-                             '-o', 'ServerAliveCountMax=3',
-                             shlex.quote(ssh), shlex.quote(cmd)])
+            return ' '.join(['ssh', '-t'] + SSH_OPTS
+                            + [shlex.quote(ssh), shlex.quote(cmd)])
         return cmd
 
     def monitor_command(self):
@@ -278,7 +339,7 @@ class HostManager:
             return []
         local = os.path.expanduser(str(f.get('local_dir', '~/robot_logs')))
         keep = int(f.get('keep', 5))
-        opts = '-o ConnectTimeout=5 -o BatchMode=yes -o ServerAliveInterval=5'
+        opts = ' '.join(SSH_OPTS + ['-o', 'BatchMode=yes'])
         host = shlex.quote(ssh)
         out = []
         for remote in [str(p).strip() for p in (f.get('remote_dirs') or [])]:
@@ -288,13 +349,15 @@ class HostManager:
             rel = remote[2:] if remote.startswith('~/') else remote
             name = os.path.basename(rel.rstrip('/')) or 'logs'
             dest = shlex.quote(os.path.join(local, name))
-            have = f'ssh {opts} {host} {shlex.quote("test -d " + shlex.quote(rel))}'
+            # 3 = the folder is not on the robot; ssh's own failure (255) passes through
+            have = (f'ssh {opts} {host} {shlex.quote("test -d " + shlex.quote(rel))}; '
+                    'rc=$?; [ $rc -eq 1 ] && exit 3; [ $rc -ne 0 ] && exit $rc')
             rsync = (f'rsync -a --timeout=30 -e "ssh {opts}" '
                      f'{host}:{shlex.quote(rel + "/")} {dest}/')
             tar_remote = (f'cd {shlex.quote(rel)} && ls -1t | head -n {keep} '
                           f'| tr "\\n" "\\0" | xargs -0 -r tar -cf - --')
             tar = f'ssh {opts} {host} {shlex.quote(tar_remote)} | tar -xf - -C {dest}'
-            cmd = (f'{have} || exit 3; mkdir -p {dest} && '
+            cmd = (f'{have}; mkdir -p {dest} && '
                    f'if command -v rsync >/dev/null && ssh {opts} {host} '
                    f'"command -v rsync" >/dev/null 2>&1; then {rsync}; else {tar}; fi')
             out.append((remote, cmd))
@@ -310,6 +373,20 @@ class HostManager:
         wait = float(f.get('wait_s', 3.0))
         if wait > 0:                 # the Program Manager writes its report on the way out
             time.sleep(wait)
+        ssh = str(self.robot.get('ssh', ''))
+        opts = ' '.join(SSH_OPTS + ['-o', 'BatchMode=yes'])
+        try:
+            probe = subprocess.run(['bash', '-c', f'ssh {opts} {shlex.quote(ssh)} true'],
+                                   capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            probe = subprocess.CompletedProcess([], 255, '', 'timed out')
+        if probe.returncode != 0:
+            why = (probe.stderr or '').strip().splitlines()[-1:] or ['no answer']
+            self._log(f'Robot logs NOT copied: cannot ssh to {ssh} ({why[0]}).')
+            if 'Permission denied' in (probe.stderr or ''):
+                self._log(f'  ssh needs a key: run once  ssh-copy-id {ssh}')
+            self._log('  When the robot answers:  ros2 run main_ros fetch_robot_logs')
+            return
         self._log(f'Copying the robot logs to {local} ...')
         timeout = float(f.get('timeout_s', 120.0))
         copied = 0
@@ -324,7 +401,9 @@ class HostManager:
                 copied += 1
                 self._log(f'  {remote} -> {os.path.join(local, os.path.basename(remote.rstrip("/")))}')
             elif res.returncode == 3:
-                self._log(f'  {remote}: not on the robot (skipped)')
+                self._log(f'  {remote}: no such folder on the robot (skipped)')
+            elif res.returncode == 255:
+                self._log(f'  {remote}: ssh to the robot failed (link dropped?)')
             else:
                 text = (res.stderr or res.stdout or '').strip()
                 err = text.splitlines()[-2:]
@@ -352,6 +431,7 @@ def fetch_main(args=None):
     holder = HostManager.__new__(HostManager)       # only the copy: no log dir, no windows
     holder.mode, holder.robot = opts.mode, dict(robot, fetch_logs=fetch)
     holder._log = lambda text: print(text, flush=True)
+    pin_robot_address(holder.robot, holder._log)
     if not holder.fetch_logs_commands():
         print(f'robot.{opts.mode}: no ssh or no fetch_logs.remote_dirs in {config_file}')
         return 1
