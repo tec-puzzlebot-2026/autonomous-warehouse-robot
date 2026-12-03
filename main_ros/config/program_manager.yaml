@@ -66,6 +66,10 @@ modes:
     log_root: ""            # "" = main_ros/logs
     # Started with the Program Manager, stopped at shutdown: <log dir>/<name>.txt, copied
     # to the laptop on close (host_manager.yaml fetch_logs). [] = none.
+    # restock.yaml values changed for this mode only (section restock)
+    restock_overrides:
+      logo_min_conf: 0.80    # a logo counts from 80 % (sim: restock.yaml)
+      min_far_conf: 0.80     # a far box starts a box task from 80 % (sim: restock.yaml)
     perf_capture:
       - name: perf_tegrastats   # RAM, swap, CPU per core, GPU (GR3D), temperatures, 1 s
         cmd: "tegrastats --interval 1000 | while IFS= read -r l; do printf '%(%T)T %s\\n' -1 \"$l\"; done"
@@ -85,10 +89,16 @@ modes:
       forklift_socket: /tmp/control_forklift-mission.sock
       # forklift: real = the lift below (forklift_controller, forklift_operate, the
       # bridge); placeholder = NO lift: forklift_controller / forklift_operate are not
-      # started, PickBox and SetDownBox each just wait 2 s (forklift_placeholder), and
-      # every box goes to the drop zone (ArUco 21). The docking in front of the box is
-      # the real one. At launch: forklift:=real | forklift:=placeholder.
+      # started and PickBox and SetDownBox each just wait 2 s (forklift_placeholder).
+      # Everything else is the real thing: the docking in front of the box, the
+      # delivery (its company's dock; unknown docks: the openings near the drop zone,
+      # their logos read) and the set-down inside. At launch: forklift:=real | placeholder.
       forklift: placeholder
+      # Real robot only (the sim keeps its own): the three models' confidence threshold
+      # (logos, far boxes, the near box), and the near box the docking measures: closest
+      # (the one straight ahead, nearest; neighbours ignored) or largest.
+      vision_conf: 0.80
+      box_target_select: closest
       forklift_placeholder_cmd: "ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:=false -p pick_duration_s:=2.0 -p set_down_duration_s:=2.0"
       # PickBox / SetDownBox: the bridge runs pick_back (pick_real.json, the CAD numbers
       # of the sim) on the real lift; pick_back drives on /forklift/pick_cmd_vel and the
@@ -347,7 +357,7 @@ steps:
   - name: vision_gpu
     modes: [real]
     stage: quality
-    cmd: "ros2 run main_ros vision_gpu logo_detector.model={logo_model} logo_detector.max_rate_hz=2.0 logo_detector.references={logo_references} box_far.model={box_far_model} box_far.settings={config_dir}/box_far.yaml box_far.enabled=false box_far.max_rate_hz=5.0 box_target.model={box_near_model} box_target.settings={config_dir}/near_box.yaml box_target.enabled=false box_target.min_conf=0.45 box_target.low_conf=0.20 box_target.min_color_fraction=0.15 all.image_topic={image_topic} all.use_sim_time={use_sim_time}"
+    cmd: "ros2 run main_ros vision_gpu logo_detector.model={logo_model} logo_detector.max_rate_hz=2.0 logo_detector.references={logo_references} box_far.model={box_far_model} box_far.settings={config_dir}/box_far.yaml box_far.enabled=false box_far.max_rate_hz=5.0 box_target.model={box_near_model} box_target.settings={config_dir}/near_box.yaml box_target.enabled=false box_target.min_conf={vision_conf} box_target.low_conf=0.20 box_target.min_color_fraction=0.15 box_target.select={box_target_select} logo_detector.conf={vision_conf} box_far.min_conf={vision_conf} all.image_topic={image_topic} all.use_sim_time={use_sim_time}"
     ready:
       - message: /logo_detector/status
       - message: /box_far/status

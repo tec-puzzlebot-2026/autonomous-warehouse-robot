@@ -147,6 +147,10 @@ class BoxTargetNode(Node):
         min_color = float(self.declare_parameter("min_color_fraction", -1.0).value)
         if min_color >= 0:
             self.det.s["min_color_fraction"] = min_color
+        # largest | closest (near_box.select_target): "" = the yaml's (largest by default)
+        select = str(self.declare_parameter("select", "").value or "").strip().lower()
+        if select in ("largest", "closest"):
+            self.det.s["select"] = select
         lo = list(self.declare_parameter("hsv_lower", [0]).value)
         hi = list(self.declare_parameter("hsv_upper", [0]).value)
         if len(lo) == 3 and len(hi) == 3:
@@ -154,9 +158,10 @@ class BoxTargetNode(Node):
         s = self.det.s
         self.get_logger().info(
             "backend %s | roi %s -> net %s | min size %s px | conf >= %.2f | carton colour "
-            ">= %.0f %% | topic %s | warm-up %.0f ms" % (
+            ">= %.0f %% | target: %s | topic %s | warm-up %.0f ms" % (
                 self.det.be.name, s["roi"], s["net"], s["min_size_px"], float(s["conf"]),
-                100 * float(s.get("min_color_fraction", 0)), topic, warm_ms))
+                100 * float(s.get("min_color_fraction", 0)), s.get("select", "largest"),
+                topic, warm_ms))
 
         self.topic = topic
         self.qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,

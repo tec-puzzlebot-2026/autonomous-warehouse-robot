@@ -180,12 +180,30 @@ def box_iou(a, b):
     return inter / ua if ua > 0 else 0.0
 
 
-def select_target(dets, min_size, prev_box=None, sticky=1.0):
-    """Drop far (small) boxes, keep the largest. With prev_box, stay on the box that
-    overlaps it unless the largest is more than 1/sticky times bigger."""
+def select_target(dets, min_size, prev_box=None, sticky=1.0, mode="largest", frame_w=640):
+    """The target among the big-enough (near) boxes.
+
+    mode "largest" (default): the largest; with prev_box, stay on the box that overlaps
+    it unless the largest is more than 1/sticky times bigger.
+    mode "closest": the box nearest the robot = the lowest bottom edge in the image (the
+    floor is nearer lower down), boxes cut by the image's side edges and boxes off to
+    the side counting as farther; with prev_box, stay on the same box unless another is
+    clearly closer. Neighbouring boxes next to the one being docked are ignored.
+    """
     near = [d for d in dets if box_size(d["box"]) >= min_size]
     if not near:
         return None
+    if str(mode).lower() == "closest":
+        def score(d):
+            x1, _y1, x2, y2 = d["box"][:4]
+            cut = x1 <= 2 or x2 >= frame_w - 2               # partly out of the image
+            return float(y2) - 0.25 * abs(0.5 * (x1 + x2) - 0.5 * frame_w) - (40.0 if cut else 0.0)
+        best = max(near, key=score)
+        if prev_box is not None:
+            same = max(near, key=lambda d: box_iou(d["box"], prev_box))
+            if box_iou(same["box"], prev_box) > 0.3 and score(same) >= score(best) - 30.0:
+                return same
+        return best
     area = lambda d: (d["box"][2] - d["box"][0]) * (d["box"][3] - d["box"][1])
     best = max(near, key=area)
     if prev_box is not None and sticky < 1.0:
@@ -468,7 +486,9 @@ class NearBoxDetector:
             dets = self._gate(frame, decode(outs[0], nc, self.s, meta))
             self.n_det = len(dets)
             self._keep_all(dets)
-            det = select_target(dets, self.s["min_size_px"], self.prev, self.s["sticky"])
+            mode, fw = self.s.get("select", "largest"), int(self.s["frame"][0])
+            det = select_target(dets, self.s["min_size_px"], self.prev, self.s["sticky"],
+                                mode, fw)
             target = None
             if det is not None:
                 poly = target_mask(det, outs[1], meta, self.s["net"]) if len(outs) > 1 else None
@@ -476,7 +496,8 @@ class NearBoxDetector:
             else:
                 # no carton-coloured box: the biggest confident one the colour gate dropped,
                 # with its outline (a node tracking a box decides if it is the one)
-                weak = select_target(getattr(self, "_weak_dets", []), self.s["min_size_px"])
+                weak = select_target(getattr(self, "_weak_dets", []), self.s["min_size_px"],
+                                     None, 1.0, mode, fw)
                 if weak is not None:
                     poly = (target_mask(weak, outs[1], meta, self.s["net"])
                             if len(outs) > 1 else None)

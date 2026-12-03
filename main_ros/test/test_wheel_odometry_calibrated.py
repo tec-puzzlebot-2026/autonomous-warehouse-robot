@@ -153,3 +153,31 @@ def test_the_real_pick_config_loads_and_drives_on_its_own_topic():
               'rear_overhang_m', 'first_level_mm', 'lift_max_height_mm'):
         assert getattr(real, k) == getattr(sim, k), k       # the same CAD
     assert 'camera_optical_frame' in real.static_transforms
+
+
+def test_real_vision_thresholds_and_closest_box_only_on_the_real_robot():
+    cfg = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))
+    real = cfg['modes']['real']
+    assert float(real['placeholders']['vision_conf']) == 0.80
+    assert real['placeholders']['box_target_select'] == 'closest'
+    assert real['restock_overrides'] == {'logo_min_conf': 0.80, 'min_far_conf': 0.80}
+    assert 'restock_overrides' not in cfg['modes']['sim']
+    step = next(s for s in cfg['steps'] if s['name'] == 'vision_gpu')
+    for key in ('logo_detector.conf={vision_conf}', 'box_far.min_conf={vision_conf}',
+                'box_target.min_conf={vision_conf}', 'box_target.select={box_target_select}'):
+        assert key in step['cmd']
+    sim_near = next(s for s in cfg['steps'] if s['name'] == 'box_target')
+    assert 'min_conf:=0.45' in sim_near['cmd']                  # the sim keeps its own
+
+
+def test_closest_box_ignores_a_bigger_neighbour():
+    from main_ros.vision.boxes.near_box import select_target
+    ahead = {'box': [250, 200, 390, 400], 'conf': 0.9}
+    side = {'box': [400, 180, 600, 410], 'conf': 0.9}         # bigger, off to the side
+    cut = {'box': [0, 150, 120, 470], 'conf': 0.9}            # cut by the image edge
+    assert select_target([ahead, side, cut], 60)['box'] == side['box']      # largest
+    assert select_target([ahead, side, cut], 60, mode='closest')['box'] == ahead['box']
+    # locked on: a slightly closer-looking neighbour does not steal it
+    nb = {'box': [380, 205, 520, 412], 'conf': 0.9}
+    assert select_target([ahead, nb], 60, prev_box=ahead['box'],
+                         mode='closest')['box'] == ahead['box']

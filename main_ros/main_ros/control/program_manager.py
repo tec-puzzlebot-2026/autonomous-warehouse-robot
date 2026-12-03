@@ -228,13 +228,15 @@ class ProgramManager(Node):
             self.placeholders['forklift'] = forklift_arg
         self.forklift_placeholder = self.placeholders.get('forklift') == 'placeholder'
         if self.forklift_placeholder:
-            # no lift: PickBox / SetDownBox only wait; every box to the drop zone
+            # no lift: PickBox / SetDownBox only wait (the delivery is the real one)
             cmd = self.placeholders.get('forklift_placeholder_cmd') or (
                 'ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:='
                 + self.placeholders['use_sim_time'])
             self.placeholders['forklift_cmd'] = cmd
+        overrides = dict(mode_cfg.get('restock_overrides') or {})
+        if overrides:                  # this mode only (the real robot's thresholds)
             self.restock_cfg['restock'] = dict(self.restock_cfg.get('restock') or {},
-                                               deliver_to='drop_zone')
+                                               **overrides)
         self.store = ms.MissionStore(os.path.join(self.placeholders['maps_dir'], 'missions'))
         self.mission_folder = None
         self.start_folder = None
@@ -333,8 +335,7 @@ class ProgramManager(Node):
         self._log_line(f'config: {cfg_file}')
         self._log_line(f'logs  : {self.log_dir}')
         if self.forklift_placeholder:
-            self._log_line('forklift: PLACEHOLDER (no lift: PickBox / SetDownBox wait, '
-                           'every box to the drop zone)')
+            self._log_line('forklift: PLACEHOLDER (no lift: PickBox / SetDownBox only wait)')
         for stage in mc.STAGES:
             names = [s.name for s in self.steps if s.stage == stage]
             if names:
