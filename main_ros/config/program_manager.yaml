@@ -83,10 +83,16 @@ modes:
       forklift_port: /dev/serial/by-id/usb-SIPEED_JTAG_Debugger_FactoryAIOT_Pro-if01-port0
       forklift_calibration: ~/forklift_ws/calibracion_elevador.json
       forklift_socket: /tmp/control_forklift-mission.sock
+      # forklift: real = the lift below (forklift_controller, forklift_operate, the
+      # bridge); placeholder = NO lift: forklift_controller / forklift_operate are not
+      # started, PickBox and SetDownBox each just wait 2 s (forklift_placeholder), and
+      # every box goes to the drop zone (ArUco 21). The docking in front of the box is
+      # the real one. At launch: forklift:=real | forklift:=placeholder.
+      forklift: placeholder
+      forklift_placeholder_cmd: "ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:=false -p pick_duration_s:=2.0 -p set_down_duration_s:=2.0"
       # PickBox / SetDownBox: the bridge runs pick_back (pick_real.json, the CAD numbers
       # of the sim) on the real lift; pick_back drives on /forklift/pick_cmd_vel and the
-      # bridge copies it to the relay (/cmd_vel_in). Without the forklift:
-      #   forklift_cmd: "ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:=false"
+      # bridge copies it to the relay (/cmd_vel_in). Used with forklift: real.
       forklift_cmd: "ros2 run main_ros forklift_bridge --ros-args -p use_sim_time:=false -p pick_config:=pick_real.json -p base_cmd_topic:=/cmd_vel_in"
       # Odometry: wheels = the Hackerboard encoders (rad/s) with Chris's calibration
       # (navigation/calibration/motion/motion_model.yaml: a radius per wheel, the
@@ -436,6 +442,7 @@ steps:
   # (forklift/target_height_mm in, current_height_mm, state, the IR readings out).
   - name: forklift_controller
     modes: [real]
+    when: {forklift: real}        # not with forklift: placeholder
     stage: restocking
     cmd: "ros2 run main_ros forklift_controller --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket}"
     ready:
@@ -445,6 +452,7 @@ steps:
 
   - name: forklift_operate
     modes: [real]
+    when: {forklift: real}        # not with forklift: placeholder
     stage: restocking
     cmd: "ros2 run main_ros forklift_operate --calibration {forklift_calibration} --socket {forklift_socket} --ros-args -p use_sim_time:=false"
     ready:

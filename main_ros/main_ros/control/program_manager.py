@@ -178,6 +178,8 @@ class ProgramManager(Node):
         restock_only = restock_only or bool(deliver_only)
         # Debug: every detector on the whole mission (ArUco too), for the overlay
         self.vision_debug = bool(self.declare_parameter('vision_debug', False).value)
+        # real | placeholder: overrides the mode's forklift (program_manager.yaml)
+        forklift_arg = str(self.declare_parameter('forklift', '').value or '').strip().lower()
         # wheels | laser: overrides the mode's odom_source (program_manager.yaml)
         odom_source = str(self.declare_parameter('odom_source', '').value or ''
                           ).strip().lower()
@@ -220,6 +222,19 @@ class ProgramManager(Node):
             self.restock_cfg.setdefault('restock', {})
             self.restock_cfg['restock'] = dict(self.restock_cfg['restock'] or {},
                                                debug_carry=deliver_only)
+        if forklift_arg:
+            if forklift_arg not in ('real', 'placeholder'):
+                raise ValueError(f'forklift must be "real" or "placeholder", got "{forklift_arg}"')
+            self.placeholders['forklift'] = forklift_arg
+        self.forklift_placeholder = self.placeholders.get('forklift') == 'placeholder'
+        if self.forklift_placeholder:
+            # no lift: PickBox / SetDownBox only wait; every box to the drop zone
+            cmd = self.placeholders.get('forklift_placeholder_cmd') or (
+                'ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:='
+                + self.placeholders['use_sim_time'])
+            self.placeholders['forklift_cmd'] = cmd
+            self.restock_cfg['restock'] = dict(self.restock_cfg.get('restock') or {},
+                                               deliver_to='drop_zone')
         self.store = ms.MissionStore(os.path.join(self.placeholders['maps_dir'], 'missions'))
         self.mission_folder = None
         self.start_folder = None
@@ -317,6 +332,9 @@ class ProgramManager(Node):
             self._log_line(f'saved map: {self.start_folder} (stage 1 skipped)')
         self._log_line(f'config: {cfg_file}')
         self._log_line(f'logs  : {self.log_dir}')
+        if self.forklift_placeholder:
+            self._log_line('forklift: PLACEHOLDER (no lift: PickBox / SetDownBox wait, '
+                           'every box to the drop zone)')
         for stage in mc.STAGES:
             names = [s.name for s in self.steps if s.stage == stage]
             if names:

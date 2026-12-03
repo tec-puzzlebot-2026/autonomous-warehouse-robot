@@ -85,7 +85,7 @@ def test_without_a_motion_model_it_is_the_plain_model():
     assert abs(o.theta - 2 * 0.05 * 10 * 0.2 / 0.17) < 1e-6 and abs(o.x) < 1e-9
 
 
-def _steps(mode, odom_source=None):
+def _steps(mode, odom_source=None, forklift=None):
     pm = _import('main_ros.control.program_manager')
     o = object.__new__(pm.ProgramManager)
     o.cfg = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))
@@ -93,6 +93,8 @@ def _steps(mode, odom_source=None):
     o.placeholders = dict(o.cfg['modes'][mode].get('placeholders') or {})
     if odom_source:
         o.placeholders['odom_source'] = odom_source
+    if forklift:
+        o.placeholders['forklift'] = forklift
     o.placeholders.update(mode=mode, config_dir='', use_sim_time='false', maps_dir='',
                           mission_dir='', slam_args='', models_dir='', log_dir='')
     return [s.name for s in o._load_steps()]
@@ -123,13 +125,22 @@ def test_covariance_is_published_from_P():
 
 
 def test_the_real_robot_starts_the_lift_and_the_bridge_with_the_real_pick_config():
-    names = _steps('real')
+    names = _steps('real', forklift='real')
     assert names.index('forklift_controller') < names.index('forklift_operate') \
         < names.index('forklift')
     assert 'sim_forklift' not in names and 'sim_forklift' in _steps('sim')
     real = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['modes']['real']
     cmd = real['placeholders']['forklift_cmd']
     assert 'forklift_bridge' in cmd and 'pick_real.json' in cmd
+
+
+def test_forklift_placeholder_skips_the_lift_scripts():
+    names = _steps('real', forklift='placeholder')
+    assert 'forklift' in names
+    assert 'forklift_controller' not in names and 'forklift_operate' not in names
+    real = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['modes']['real']
+    cmd = real['placeholders']['forklift_placeholder_cmd']
+    assert 'forklift_placeholder' in cmd and 'pick_duration_s:=2.0' in cmd
 
 
 def test_the_real_pick_config_loads_and_drives_on_its_own_topic():

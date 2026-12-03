@@ -21,6 +21,8 @@ One run, four stages; after each one the monitor waits for a key (S next, K skip
     restock_only:=true               with map:=, straight on to stages 3 and 4
     vision_debug:=true               every detector on the whole mission (/vision/overlay)
     odom_source:=laser               real robot: rf2o LiDAR odometry instead of the wheels
+    forklift:=placeholder | real     real robot: no lift (pick / set-down wait 2 s, every
+                                     box to the drop zone) or the real lift
     deliver_only:=<company>          restock_only, but the run starts as if a box of that
                                      company were on the forks: lift up, straight to delivery
 
@@ -73,6 +75,7 @@ def generate_launch_description():
                                            value_type=str),
             'odom_source': ParameterValue(LaunchConfiguration('odom_source'),
                                           value_type=str),
+            'forklift': ParameterValue(LaunchConfiguration('forklift'), value_type=str),
             'vision_debug': ParameterValue(LaunchConfiguration('vision_debug'),
                                            value_type=bool),
         }],
@@ -104,6 +107,10 @@ def generate_launch_description():
         DeclareLaunchArgument('vision_debug', default_value='false',
                               description='every detector (ArUco, logos, boxes, QR) on the '
                               'whole mission: all of them on /vision/overlay'),
+        DeclareLaunchArgument('forklift', default_value='',
+                              description='real robot: real | placeholder (no lift: '
+                              'pick and set-down wait 2 s, boxes to the drop zone); '
+                              '"" = program_manager.yaml'),
         DeclareLaunchArgument('odom_source', default_value='',
                               description='wheels (calibrated encoders) or laser (rf2o, '
                               'real robot backup); empty = program_manager.yaml'),
