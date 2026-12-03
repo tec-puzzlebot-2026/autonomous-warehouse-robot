@@ -24,5 +24,16 @@ echo "Models in $MODELS"
 for m in logos_yolo11n boxes_seg_v1 boxes_seg_v2; do
     [ -f "$MODELS/$m.engine" ] && ok "$m.engine" || bad "$m.engine missing -> main_ros/scripts/jetson/build_engines.sh"
 done
-[ -f "$MODELS/near_box.yaml" ] && ok "near_box.yaml (box_target settings)" \
-    || bad "near_box.yaml missing next to the models: box_target falls back to net 320x192 and refuses the 640x640 model"
+[ -f "$MODELS/near_box.yaml" ] && ok "near_box.yaml (box_target ROI and thresholds)" \
+    || bad "near_box.yaml missing next to the models: box_target runs with the built-in defaults (ROI, min size)"
+for m in logos_yolo11n boxes_seg_v1 boxes_seg_v2; do
+    if [ -f "$MODELS/$m.engine" ] && [ "$MODELS/$m.onnx" -nt "$MODELS/$m.engine" ]; then
+        bad "$m.engine is older than $m.onnx -> rebuild: main_ros/scripts/jetson/build_engines.sh $m.onnx"
+    fi
+done
+echo "Camera"
+command -v gst-launch-1.0 >/dev/null && ok "GStreamer tools" || bad "gst-launch-1.0 missing"
+pkg-config --exists gstreamer-app-1.0 gstreamer-video-1.0 && ok "GStreamer dev files (C++ camera)" \
+    || bad "GStreamer dev files missing: sudo apt install libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev"
+{ [ -f /usr/include/turbojpeg.h ] || pkg-config --exists libturbojpeg; } && ok "libturbojpeg (compressed images)" \
+    || bad "libturbojpeg missing: sudo apt install libturbojpeg0-dev (else no /camera/image_rect/compressed)"

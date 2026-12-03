@@ -1,17 +1,25 @@
 """Runtime vision pipeline: camera -> colour correction -> rectification.
 
-    ros2 launch main_ros vision.launch.py                         # OpenCV route
-    ros2 launch main_ros vision.launch.py rectifier:=image_proc   # image_pipeline route
+    ros2 launch main_ros vision.launch.py                         # C++ camera (default)
+    ros2 launch main_ros vision.launch.py framerate:=10
+    ros2 launch main_ros vision.launch.py camera_impl:=python     # Python nodes (calibration)
+    ros2 launch main_ros vision.launch.py camera_impl:=python rectifier:=image_proc
     ros2 launch main_ros vision.launch.py apply_color:=false
 
-Topics: /camera/image_raw, /camera/camera_info, /camera/image_cc (colour
-corrected), /camera/image_rect (colour corrected + rectified).
+camera_impl:=cpp  one C++ node (main_ros_cpp csi_camera): capture, colour correction and
+                  rectification in one pass; /camera/image_rect, /camera/camera_info,
+                  /camera/image_raw and /camera/image_rect/compressed (JPEG, for Foxglove
+                  over Wi-Fi), each computed only while someone subscribes. Its tables are
+                  made here, at launch, from the same calibration files (rect_tables.py).
+camera_impl:=python  camera_node.py + image_processing_node.py (+ /camera/image_cc, and the
+                  set_camera_info service the calibration tools need).
 """
 import os
+import tempfile
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
@@ -28,15 +36,29 @@ def generate_launch_description():
     rectifier = LaunchConfiguration('rectifier')
     apply_color = LaunchConfiguration('apply_color')
 
+    impl = LaunchConfiguration('camera_impl')
+    is_python = PythonExpression(["'", impl, "' == 'python'"])
     use_opencv = PythonExpression(["'", rectifier, "' == 'opencv'"])
-    use_image_proc = PythonExpression(["'", rectifier, "' == 'image_proc'"])
+    use_image_proc = PythonExpression(["'", impl, "' == 'python' and '", rectifier,
+                                       "' == 'image_proc'"])
     color_on = PythonExpression(["'", apply_color, "'.lower() == 'true'"])
     run_processing = PythonExpression(
-        ["'", rectifier, "' == 'opencv' or '", apply_color, "'.lower() == 'true'"])
+        ["'", impl, "' == 'python' and ('", rectifier, "' == 'opencv' or '", apply_color,
+         "'.lower() == 'true')"])
     rectify_input = PythonExpression(
         ["'/camera/image_cc' if '", apply_color, "'.lower() == 'true' else '/camera/image_raw'"])
 
     args = [
+        DeclareLaunchArgument('camera_impl', default_value='cpp',
+                              description='cpp (main_ros_cpp csi_camera) | python'),
+        DeclareLaunchArgument('framerate', default_value='15',
+                              description='camera frames per second (the detectors use 2-5)'),
+        DeclareLaunchArgument('threads', default_value='2',
+                              description='cpp: threads for colour + rectification'),
+        DeclareLaunchArgument('jpeg_quality', default_value='60',
+                              description='cpp: /camera/image_rect/compressed quality (1-100)'),
+        DeclareLaunchArgument('compressed_rate_hz', default_value='5.0',
+                              description='cpp: max rate of /camera/image_rect/compressed'),
         DeclareLaunchArgument('calib_dir', default_value=DEFAULT_CAMERA_CALIB_DIR),
         DeclareLaunchArgument('rectifier', default_value='opencv',
                               description='opencv (main_ros node) | image_proc (image_pipeline)'),
@@ -55,8 +77,11 @@ def generate_launch_description():
         launch_arguments={'calib_dir': calib_dir,
                           'width': LaunchConfiguration('width'),
                           'height': LaunchConfiguration('height'),
+                          'framerate': LaunchConfiguration('framerate'),
                           'flip_method': LaunchConfiguration('flip_method')}.items(),
+        condition=IfCondition(is_python),
     )
+    cpp_camera = OpaqueFunction(function=_cpp_camera)
 
     processing = Node(
         package='main_ros', executable='image_processing', name='image_processing',
@@ -84,4 +109,36 @@ def generate_launch_description():
             ),
         ],
     )
-    return LaunchDescription(args + [camera, processing, image_proc])
+    return LaunchDescription(args + [camera, cpp_camera, processing, image_proc])
+
+
+def _cpp_camera(context):
+    """C++ camera: write its colour + rectification tables now, then start it."""
+    def get(name):
+        return LaunchConfiguration(name).perform(context)
+
+    if get('camera_impl') != 'cpp':
+        return []
+    from main_ros.vision.camera import rect_tables
+    width, height = int(get('width')), int(get('height'))
+    mx, my, gains, info, notes = rect_tables.build(
+        width, height, get('calib_dir'), alpha=float(get('alpha')),
+        apply_color=get('apply_color').lower() == 'true')
+    path = os.path.join(tempfile.gettempdir(),
+                        f'main_ros_rect_tables_{os.getuid()}_{width}x{height}.bin')
+    rect_tables.write(path, mx, my, gains, info)
+    for n in notes:
+        print(f'[vision.launch] {n}')
+    return [Node(
+        package='main_ros_cpp', executable='csi_camera', name='camera_node',
+        namespace='camera', output='screen',
+        parameters=[{
+            'tables_file': path,
+            'width': width, 'height': height,
+            'framerate': int(get('framerate')),
+            'flip_method': int(get('flip_method')),
+            'threads': int(get('threads')),
+            'jpeg_quality': int(get('jpeg_quality')),
+            'compressed_rate_hz': float(get('compressed_rate_hz')),
+        }],
+    )]

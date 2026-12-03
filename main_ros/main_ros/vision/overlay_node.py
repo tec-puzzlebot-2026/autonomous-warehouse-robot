@@ -19,6 +19,11 @@ Subscribes  image_topic (default /camera/image_raw), /aruco/detections,
             /logo_detector/detections, /box_far/target, /box_target/target,
             /qr_reader/codes
 Publishes   /vision/overlay (sensor_msgs/Image, bgr8) - only while someone subscribes
+            /vision/overlay/compressed (sensor_msgs/CompressedImage, JPEG) - the one to
+                watch in Foxglove over Wi-Fi (~30 kB instead of 900 kB a frame)
+            Both at most max_rate_hz (default 5); camera frames are only decoded when an
+            overlay is actually drawn.
+Parameters  image_topic, max_age_s, aruco_names, max_rate_hz, jpeg_quality (default 60)
 
     ros2 run main_ros vision_overlay --ros-args -p image_topic:=/camera/image_raw
 """
@@ -33,7 +38,8 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image
+from rclpy.serialization import deserialize_message
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import String
 
 
@@ -94,6 +100,10 @@ class VisionOverlay(Node):
         p = self.declare_parameter
         image_topic = p('image_topic', '/camera/image_raw').value
         self.max_age = float(p('max_age_s', 1.0).value)
+        rate = float(p('max_rate_hz', 5.0).value)
+        self.min_period = 1.0 / rate if rate > 0 else 0.0
+        self.last_t = 0.0
+        self.jpeg_quality = int(p('jpeg_quality', 60).value)
         names = p('aruco_names', ['21:drop zone']).value      # "id:name" labels
         self.aruco_names = {}
         for item in names:
@@ -108,7 +118,10 @@ class VisionOverlay(Node):
                            ('qr', '/qr_reader/codes')):
             self.create_subscription(String, topic, lambda m, k=key: self.on_json(k, m), 10)
         self.pub = self.create_publisher(Image, '/vision/overlay', 2)
-        self.create_subscription(Image, image_topic, self.on_image, qos_profile_sensor_data)
+        self.pub_jpeg = self.create_publisher(CompressedImage, '/vision/overlay/compressed',
+                                              qos_profile_sensor_data)
+        self.create_subscription(Image, image_topic, self.on_raw, qos_profile_sensor_data,
+                                 raw=True)
         self.get_logger().info(f'vision overlay: {image_topic} -> /vision/overlay')
 
     def on_json(self, key, msg):
@@ -125,9 +138,18 @@ class VisionOverlay(Node):
             return None
         return data
 
-    def on_image(self, msg):
-        if self.pub.get_subscription_count() == 0:
+    def on_raw(self, raw):
+        """Decode the frame only when an overlay will be drawn (watched, rate limit)."""
+        if self.pub.get_subscription_count() == 0 and \
+                self.pub_jpeg.get_subscription_count() == 0:
             return
+        now = time.monotonic()
+        if self.min_period and now - self.last_t < self.min_period:
+            return
+        self.last_t = now
+        self.on_image(deserialize_message(raw, Image))
+
+    def on_image(self, msg):
         try:
             img = image_to_bgr(msg).copy()
         except ValueError as exc:
@@ -195,7 +217,14 @@ class VisionOverlay(Node):
                 x, y = np.asarray(d['corners'], dtype=float).min(axis=0)
                 label(img, text, (x, y - 4), GREEN)
         label(img, 'on: ' + (', '.join(on) if on else 'ArUco only'), (6, 18), WHITE)
-        self.pub.publish(bgr_to_image(img, msg.header))
+        if self.pub.get_subscription_count() > 0:
+            self.pub.publish(bgr_to_image(img, msg.header))
+        if self.pub_jpeg.get_subscription_count() > 0:
+            ok, buf = cv2.imencode('.jpg', img, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
+            if ok:
+                m = CompressedImage()
+                m.header, m.format, m.data = msg.header, 'jpeg', buf.tobytes()
+                self.pub_jpeg.publish(m)
 
 
 def main(args=None):

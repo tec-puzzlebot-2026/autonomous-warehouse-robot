@@ -62,6 +62,8 @@ class LogoDetector:
         self.s = {'classes': self.companies, 'frame': [640, 480], 'roi': [0, 0, 640, 480],
                   'net': list(net), 'conf': conf, 'nms_iou': nms_iou, 'max_det': max_det}
         self.be = nb.make_backend(model, backend)
+        if getattr(self.be, 'net', None):          # the model's own input size wins
+            self.s['net'] = [int(v) for v in self.be.net]
 
     def _name(self, cls):
         return self.companies[cls] if 0 <= cls < len(self.companies) else str(cls)

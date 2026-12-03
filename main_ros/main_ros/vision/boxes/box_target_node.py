@@ -127,6 +127,8 @@ class BoxTargetNode(Node):
         try:
             self.det = NearBoxDetector(os.path.expanduser(model), settings, backend)
             warm_ms = warm_up(self.det, self.det.s["frame"])
+            if self.det.net_note:
+                self.get_logger().info(self.det.net_note)
         except BaseException as e:                  # SystemExit too (net size mismatch)
             self.get_logger().fatal("model %s did NOT load: %s: %s"
                                     % (model, type(e).__name__, e))

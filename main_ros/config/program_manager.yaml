@@ -103,6 +103,10 @@ modes:
       #   main_ros/scripts/jetson/install_tensorrt_python.sh). All three run in ONE
       #   process (step vision_gpu below): one CUDA context instead of three.
       logo_model: logos_yolo11n.engine
+      # SIFT backup of the logo model (logo_match.py): "none" = off. On the Nano it costs
+      # far more CPU than the network itself (SIFT on an upscaled frame); "" turns it on
+      # again with the default reference images, if the TensorRT model misses a logo.
+      logo_references: none
       box_far_model: boxes_seg_v1.engine
       box_near_model: boxes_seg_v2.engine
 
@@ -169,6 +173,7 @@ stale_process_patterns:
   - 'robot_description\.launch\.py'
   - 'vision\.launch\.py'
   - 'lib/main_ros/(camera_node|image_processing)( |$)'
+  - 'lib/main_ros_cpp/csi_camera( |$)'
   - 'jetson_bringup_script'
   - 'lib/sllidar_ros2/sllidar_node( |$)'
   - 'lib/main_ros/differential_drive( |$)'
@@ -293,10 +298,12 @@ steps:
     stage: quality
     modes: [real]
     critical: false
+    # C++ camera (main_ros_cpp csi_camera) at 15 fps; camera_impl:=python for the old nodes
     cmd: "ros2 launch main_ros vision.launch.py"
     ready:
       - message: /camera/camera_info
     timeout_s: 40
+    hint: "C++ camera: is main_ros_cpp built (colcon build ... main_ros_cpp)? Its log says why it stopped. If nvargus hangs: sudo systemctl restart nvargus-daemon."
 
   - name: aruco_detector
     stage: quality
@@ -326,7 +333,7 @@ steps:
   - name: vision_gpu
     modes: [real]
     stage: quality
-    cmd: "ros2 run main_ros vision_gpu logo_detector:model:={logo_model} logo_detector:max_rate_hz:=2.0 box_far:model:={box_far_model} box_far:settings:={config_dir}/box_far.yaml box_far:enabled:=false box_far:max_rate_hz:=5.0 box_target:model:={box_near_model} box_target:enabled:=false box_target:min_conf:=0.45 box_target:low_conf:=0.20 box_target:min_color_fraction:=0.15 all:image_topic:={image_topic} all:use_sim_time:={use_sim_time}"
+    cmd: "ros2 run main_ros vision_gpu logo_detector:model:={logo_model} logo_detector:max_rate_hz:=2.0 logo_detector:references:={logo_references} box_far:model:={box_far_model} box_far:settings:={config_dir}/box_far.yaml box_far:enabled:=false box_far:max_rate_hz:=5.0 box_target:model:={box_near_model} box_target:enabled:=false box_target:min_conf:=0.45 box_target:low_conf:=0.20 box_target:min_color_fraction:=0.15 all:image_topic:={image_topic} all:use_sim_time:={use_sim_time}"
     ready:
       - message: /logo_detector/status
       - message: /box_far/status

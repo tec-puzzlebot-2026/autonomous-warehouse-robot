@@ -13,7 +13,7 @@
 classes: [box_plain, box_drinks]   # class order of boxes_seg_v1 (any class = a box)
 frame: [640, 480]                  # camera frame the ROI below is written for
 roi: [0, 0, 640, 480]              # whole frame: boxes on the floor and on both rack levels
-net: [640, 640]
+net: [640, 480]                    # the models are exported at the camera's 640 x 480
 min_size_px: 12                    # a 12 cm box ~3 m away is ~15 px tall
 conf: 0.50                         # a box from 50 %; a NEW box task still needs
                                    # restock.yaml min_far_conf

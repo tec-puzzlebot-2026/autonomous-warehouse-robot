@@ -440,9 +440,14 @@ class NearBoxDetector:
     def __init__(self, model, settings=None, backend="auto"):
         self.s = load_settings(settings, model)
         self.be = make_backend(model, backend)
+        # The model's own input size wins: the yaml's net only matters for models that do
+        # not say (Ultralytics .pt). A mismatch is noted, not fatal (the ROI and thresholds
+        # are independent of it), so a re-export at another size needs no yaml edits.
+        self.net_note = None
         if getattr(self.be, "net", None) and list(self.be.net) != list(self.s["net"]):
-            raise SystemExit("Model input is %s but near_box.yaml says net %s - re-export or fix "
-                             "the yaml" % (self.be.net, self.s["net"]))
+            self.net_note = "model input %s, settings said net %s: using the model's" % (
+                list(self.be.net), list(self.s["net"]))
+            self.s["net"] = [int(v) for v in self.be.net]
         self.prev = None
         self.timing = {}
         self.n_det = 0
