@@ -123,9 +123,7 @@ public:
       worker_.join();
     }
     if (pipeline_) {
-      gst_element_set_state(pipeline_, GST_STATE_NULL);
-      gst_object_unref(sink_);
-      gst_object_unref(pipeline_);
+      close_pipeline();
     }
 #ifdef HAVE_TURBOJPEG
     if (tj_) {
@@ -155,6 +153,28 @@ private:
       throw std::runtime_error("camera did not start. Checks: gst-launch-1.0 nvarguscamerasrc "
               "! fakesink; if nvargus hangs: sudo systemctl restart nvargus-daemon");
     }
+  }
+
+  // Argus must see end-of-stream before the pipeline stops: going straight to NULL can
+  // block, and can leave nvargus-daemon stuck (next start: no frames until
+  // `sudo systemctl restart nvargus-daemon`).
+  void close_pipeline()
+  {
+    gst_element_send_event(pipeline_, gst_event_new_eos());
+    GstBus * bus = gst_element_get_bus(pipeline_);
+    GstMessage * msg = gst_bus_timed_pop_filtered(
+      bus, 2 * GST_SECOND, static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+    if (!msg) {
+      RCLCPP_WARN(get_logger(), "camera did not confirm end-of-stream within 2 s; stopping anyway");
+    } else {
+      gst_message_unref(msg);
+    }
+    gst_object_unref(bus);
+    gst_element_set_state(pipeline_, GST_STATE_NULL);
+    gst_object_unref(sink_);
+    gst_object_unref(pipeline_);
+    pipeline_ = nullptr;
+    sink_ = nullptr;
   }
 
   void fill_camera_info()
