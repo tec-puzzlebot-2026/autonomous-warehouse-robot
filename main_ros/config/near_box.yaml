@@ -1,0 +1,10 @@
+# boxes_seg_v2 (near box, during the approach)
+classes: [box_plain, box_drinks]
+frame: [640, 480]
+roi: [0, 0, 640, 480]      # whole frame: the box can be on the floor or on a rack level
+net: [640, 480]            # as exported
+min_size_px: 60            # only a box this big (close) counts as the target
+conf: 0.40
+nms_iou: 0.5
+max_det: 10
+sticky: 0.8

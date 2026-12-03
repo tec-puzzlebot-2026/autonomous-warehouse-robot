@@ -24,8 +24,9 @@ echo "Models in $MODELS"
 for m in logos_yolo11n boxes_seg_v1 boxes_seg_v2; do
     [ -f "$MODELS/$m.engine" ] && ok "$m.engine" || bad "$m.engine missing -> main_ros/scripts/jetson/build_engines.sh"
 done
-[ -f "$MODELS/near_box.yaml" ] && ok "near_box.yaml (box_target ROI and thresholds)" \
-    || bad "near_box.yaml missing next to the models: box_target runs with the built-in defaults (ROI, min size)"
+CONFIG="$HERE/../../config"
+[ -f "$CONFIG/near_box.yaml" ] && ok "config/near_box.yaml (box_target ROI and thresholds)" \
+    || bad "config/near_box.yaml missing (git pull?): box_target will not start"
 for m in logos_yolo11n boxes_seg_v1 boxes_seg_v2; do
     if [ -f "$MODELS/$m.engine" ] && [ "$MODELS/$m.onnx" -nt "$MODELS/$m.engine" ]; then
         bad "$m.engine is older than $m.onnx -> rebuild: main_ros/scripts/jetson/build_engines.sh $m.onnx"

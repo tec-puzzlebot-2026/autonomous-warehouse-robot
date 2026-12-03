@@ -359,6 +359,8 @@ prompts.json.*
 *.engine
 *.trt
 near_box.yaml
+# ...except the robot's own box_target settings, versioned like box_far.yaml
+!main_ros/config/near_box.yaml
 # Generic large/binary data - never commit
 !main_ros/main_ros/simulation/assets/qr/*.png
 !main_ros/main_ros/simulation/assets/aruco/*.png
