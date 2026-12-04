@@ -35,6 +35,18 @@ from .pick_geometry import (PickConfig, find_box, front_obstacle, image_to_bgr,
                             target_from_box, yaw)
 
 
+
+# Unsticking. In Isaac Sim the base sometimes stops at low speed although nothing
+# touches it (the wheels or the caster lose grip and stall). When the base is
+# commanded but has not moved for STALL_S, a short push at KICK_SPEED_MPS is sent
+# in the same direction; from the third push on, with a small alternating turn
+# that frees a caster. After MAX_KICKS pushes without moving, the pick aborts.
+STALL_S = 1.0
+KICK_S = 0.35
+KICK_SPEED_MPS = 0.12
+KICK_TURN_RADPS = 0.15
+MAX_KICKS = 6
+
 class PhysicalPickBack(Node):
     def __init__(self, cfg: PickConfig, level_mm: float, execute: bool, *, ros_args=None,
                  transform_provider=None, wait_for_ready=False, completion_check=None):
@@ -80,7 +92,7 @@ class PhysicalPickBack(Node):
         self.lift_ack = False
         self.settle_started = None
         self.retreat_start = None
-        self.stall_since, self.stall_warned = None, False
+        self.stall_since, self.kick_until, self.kicks = None, 0., 0
         self.carry_reference_mm = None
         self.carry_reference_backed = 0.
         self.carry_hits = self.static_hits = 0
@@ -140,6 +152,7 @@ class PhysicalPickBack(Node):
         failed_phase = self.phase if phase == "abortado" else None
         self.phase, self.detail = phase, detail
         self.phase_started, self.settle_started = self._now(), None
+        self.stall_since, self.kick_until, self.kicks = None, 0., 0
         payload = {"estado": phase, "detalle": detail, "nivel_mm": self.level_mm,
                    "avance_m": round(self.travel, 4), "carga_confirmada": self.load_confirmed,
                    "ejecucion": self.execute}
@@ -188,6 +201,35 @@ class PhysicalPickBack(Node):
             msg = Twist()
             msg.linear.x, msg.angular.z = float(linear), float(angular)
             self.drive.publish(msg)
+
+    def drive_unstuck(self, linear, angular, speed, room):
+        """drive_command for the insertion and the retreat, with unsticking: when the
+        base is commanded but stands still, short pushes free it (see STALL_S).
+        `room` is how far it may still go in this direction (m), so a push never
+        overshoots. Returns False after an abort."""
+        now = self._now()
+        if abs(speed) > .005:
+            self.stall_since, self.kick_until = None, 0.
+        elif self.stall_since is None:
+            self.stall_since = now
+        if now < self.kick_until:
+            push = math.copysign(max(abs(linear), min(KICK_SPEED_MPS, room/KICK_S)), linear)
+            turn = KICK_TURN_RADPS*(1 if self.kicks % 2 else -1) if self.kicks >= 3 else 0.
+            self.drive_command(push, angular+turn)
+            return True
+        if self.stall_since is not None and now-self.stall_since > STALL_S:
+            if self.kicks >= MAX_KICKS:
+                self.abort(f"{self.phase}: la base no se mueve tras {MAX_KICKS} empujes "
+                           f"({room*100:.1f} cm por recorrer)")
+                return False
+            self.kicks += 1
+            self.kick_until, self.stall_since = now+KICK_S, None
+            self.get_logger().warning(
+                f"{self.phase}: la base no se mueve ({room*100:.1f} cm por recorrer): "
+                f"empuje {self.kicks}/{MAX_KICKS}")
+            return self.drive_unstuck(linear, angular, speed, room)
+        self.drive_command(linear, angular)
+        return True
 
     def abort(self, reason):
         self.drive_command()
@@ -546,7 +588,8 @@ class PhysicalPickBack(Node):
             if forward > self.target_forward+.01:
                 self.abort("sobrepasó la cara estimada de la caja")
                 return
-            self.drive_command(min(self.cfg.max_drive_speed_mps, max(self.cfg.min_drive_speed_mps, 1.4*remaining)), straight)
+            self.drive_unstuck(min(self.cfg.max_drive_speed_mps, max(self.cfg.min_drive_speed_mps, 1.4*remaining)),
+                               straight, speed, remaining)
         elif self.phase == "deteniendo":
             self.drive_command()
             if self.settled(abs(speed) <= .008, .3):
@@ -602,20 +645,9 @@ class PhysicalPickBack(Node):
                 self.abort(f"obstáculo trasero a {rear:.3f} m del borde")
                 return
             self.carry_check(self.retreat_start-forward, scan, points)
-            # commanded backwards but the wheels do not turn: something holds the robot
-            # (in the simulation: the lifted box against the shelf above). Said once,
-            # so the log shows it; the phase limit still ends the pick.
-            if abs(speed) > .005:
-                self.stall_since = None
-            elif self.stall_since is None:
-                self.stall_since = now
-            elif now-self.stall_since > 2. and not self.stall_warned:
-                self.stall_warned = True
-                self.get_logger().warning(
-                    f"regresando: la base no se mueve ({forward*100:.1f} cm por regresar): "
-                    "algo la detiene, ¿la caja levantada choca con el estante de arriba?")
             if not self.finished:
-                self.drive_command(-min(self.cfg.max_reverse_speed_mps, max(self.cfg.min_reverse_speed_mps, 1.4*forward)), straight)
+                self.drive_unstuck(-min(self.cfg.max_reverse_speed_mps, max(self.cfg.min_reverse_speed_mps, 1.4*forward)),
+                                   straight, speed, forward)
         else:
             self.drive_command()
             if abs(forward) > .012 or abs(lateral) > .012 or abs(heading) > math.radians(4):
