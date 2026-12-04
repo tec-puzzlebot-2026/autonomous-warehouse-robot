@@ -190,6 +190,12 @@ restock:
   opening_look_turn_deg: 15.0  # turned toward the logo (left of the opening, seen from inside)
   opening_near_m: 0.40       # m: Sendero stopped this close to that pose: read the logo there
   logo_scan_deg: 25.0        # no logo in view: look this much left, then right (0 = off)
+  # Logos placed by hand (sim: the trailers never move), {company: [x, y]} on the map,
+  # the logo's center on the wall. The robot maps from the same start pose every run,
+  # so the map frame is always the same: each dock is found from its logo at LOAD and
+  # wins over what stage 2 saved. {} = only what the logo detector sees. Real robot:
+  # program_manager.yaml restock_overrides (empty there).
+  fixed_logos: {}
   # squaring up in front of the trailer: odometry = turn - drive - turn to the entrance
   # pose (break-away turns); sendero = its Align action (slow turns stall the sim base)
   dock_align_mode: odometry

@@ -73,6 +73,7 @@ modes:
     restock_overrides:
       logo_min_conf: 0.80    # a logo counts from 80 % (sim: restock.yaml)
       min_far_conf: 0.80     # a far box starts a box task from 80 % (sim: restock.yaml)
+      fixed_logos: {}        # the docks only from the logos seen (sim: restock.yaml)
     perf_capture:
       - name: perf_tegrastats   # RAM, swap, CPU per core, GPU (GR3D), temperatures, 1 s
         cmd: "tegrastats --interval 1000 | while IFS= read -r l; do printf '%(%T)T %s\\n' -1 \"$l\"; done"

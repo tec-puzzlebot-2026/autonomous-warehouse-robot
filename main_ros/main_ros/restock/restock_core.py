@@ -227,6 +227,10 @@ class RestockSettings:
     # from where the robot stands (after turning to the pose's heading)
     opening_near_m: float = 0.40
     logo_scan_deg: float = 25.0        # no logo in view: look this much left, then right
+    # Logos placed by hand, {company: [x, y]} on the map (the robot starts every mapping
+    # at the map origin, so they stay put): each one's dock is found from the map at LOAD
+    # and wins over what stage 2 saved. Empty = only what the logo detector saw.
+    fixed_logos: dict = field(default_factory=dict)
     # The far box detector runs the whole restocking (not only at the viewpoints).
     boxes_always_on: bool = True
     # Debug (launch vision_debug:=true): every detector on the whole time, so the
@@ -730,6 +734,7 @@ class RestockCore:
         self._vision()                          # every detector idle
         self.p.set_carrying(False)
         w = self.world
+        self._apply_fixed_logos(w)
         missing = [c for c in self.s.companies if c not in w.docks]
         self._event(f'mission folder {self.folder}: {len(w.markers)} markers, '
                     f'docks {sorted(w.docks)}' + (f', NO dock for {missing}' if missing else '')
@@ -749,6 +754,35 @@ class RestockCore:
             self._goto(self._after_localize())
         else:
             self._goto('LOCALIZE')
+
+    def _apply_fixed_logos(self, w):
+        """fixed_logos (restock.yaml): each company's dock found from its hand-placed
+        logo on this map; it replaces the dock stage 2 saved. A logo whose dock is not
+        found on the map leaves that company as it was (saved dock, or read on site)."""
+        fixed = {}
+        for company, xy in (self.s.fixed_logos or {}).items():
+            c = str(company).strip().lower()
+            try:
+                fixed[c] = (float(xy[0]), float(xy[1]))
+            except (TypeError, ValueError, IndexError):
+                self._event(f'fixed_logos: {company}: {xy} is not [x, y]: ignored')
+        if not fixed:
+            return
+        found = find_docks(w.grid, fixed)
+        for c, xy in fixed.items():
+            d = found.get(c)
+            if d is None:
+                self._event(f'fixed_logos: no dock opening found by the {c} logo at '
+                            f'({xy[0]:.2f}, {xy[1]:.2f}): '
+                            + ('the saved dock is kept' if c in w.docks
+                               else 'its logo is read on site'))
+                continue
+            w.docks[c] = d
+            w.logos[c] = (xy[0], xy[1], None)
+            self._event(f'fixed_logos: the {c} dock at ({d.entrance[0]:.2f}, '
+                        f'{d.entrance[1]:.2f}) (logo at {xy[0]:.2f}, {xy[1]:.2f})')
+        if found:
+            self._save_docks()
 
     def _enter_DEBUG_CARRY(self):
         """deliver_only: a box of debug_carry 'on the forks' (none really), the lift up
@@ -2702,15 +2736,28 @@ class RestockCore:
         if not self._look_done(now):
             return
         box, ph = self.box, self.ph
-        counts = {}
+        o = ph['opening']
+        # A company whose dock is already known at another opening is a neighbour's logo
+        # (the logos hang beside the openings, so the next opening's is often in view):
+        # it never names this one.
+        elsewhere = {c for c, d in self.world.docks.items()
+                     if math.hypot(d.entrance[0] - o.entrance[0],
+                                   d.entrance[1] - o.entrance[1]) > 0.30}
+        counts, ignored = {}, set()
         for _, d in self._messages('logos'):
             for det in d.get('detections', []):
                 if float(det.get('conf', 0.0)) >= self.s.logo_min_conf:
                     c = str(det.get('company'))
+                    if c in elsewhere:
+                        ignored.add(c)
+                        continue
                     counts[c] = counts.get(c, 0) + 1
         self._vision()
-        o = ph['opening']
         tried = ph['tried'] + [o.entrance]
+        if ignored and not ph.get('ignored_logged'):
+            ph['ignored_logged'] = True
+            self._event(f'{box.id}: at this opening the camera also sees '
+                        f'{", ".join(sorted(ignored))} - another opening\'s dock: ignored')
         if not counts:
             # not in view (Sendero's heading, the logo's place beside the opening): look
             # a little to the left, then to the right, before the next opening
