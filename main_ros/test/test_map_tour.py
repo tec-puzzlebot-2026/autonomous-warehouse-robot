@@ -108,7 +108,7 @@ def test_the_tour_is_closed_loops_round_the_arena_and_the_obstacles():
     assert len(firsts) >= info['loops']
     # it drives smoothly: consecutive waypoints are close, the heading follows the loop
     steps = [math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(goals, goals[1:])]
-    assert sorted(steps)[len(steps) // 2] < 1.0
+    assert sorted(steps)[len(steps) // 2] <= 1.5 + 0.06    # max_step
     # the outer loop stays ring_clearance from the walls
     xs, ys = [g[0] for g in goals], [g[1] for g in goals]
     assert min(xs) > 0.4 and max(xs) < RW.W - 0.4 and min(ys) > 0.4 and max(ys) < RW.H - 0.4

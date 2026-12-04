@@ -54,6 +54,8 @@ class TourSettings:
     simplify: float = 0.20            # m, smart: how far the polygon may cut the contour
     max_step: float = 1.5             # m, smart: longest stretch between two waypoints
     min_step: float = 0.4             # m, smart: closer waypoints are merged
+    inner_min_clearance: float = 0.3  # m, smart: closest a loop round one obstacle passes
+    min_obstacle: float = 0.3         # m, smart: smaller obstacles (boxes) get no loop
     pass_radius: float = 0.35         # m, this close to a waypoint: on to the next (0 = stop)
     stall_s: float = 6.0              # s at a goal Sendero does not finish: count it reached
     nav_timeout_s: float = 60.0
@@ -76,7 +78,9 @@ class MapTour:
                                    inner_loops=self.s.inner_loops,
                                    robot_radius=self.s.robot_radius,
                                    layout=self.s.layout, simplify=self.s.simplify,
-                                   max_step=self.s.max_step, min_step=self.s.min_step)
+                                   max_step=self.s.max_step, min_step=self.s.min_step,
+                                   inner_min_clearance=self.s.inner_min_clearance,
+                                   min_obstacle=self.s.min_obstacle)
         self.near_since = None            # first time near the current goal
         self.goals = []                   # [(x, y, theta)] in visiting order, all passes
         self.idx = 0

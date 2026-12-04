@@ -11,10 +11,15 @@ layout: smart (default)
   1. The outer loop: the contour of "the floor at least ring_clearance from anything",
      so it follows the arena's real shape, straightened into a polygon (simplify m):
      a waypoint at each corner, plus one every max_step m on long straight sides.
-  2. A loop round every obstacle (or group of obstacles closer together than
-     2 x ring_clearance, e.g. a row of racks), driven as a DETOUR from the point of
-     the outer loop nearest to it: the robot goes round it and carries on along the
-     outer loop from where it left it. No crossing the arena to reach it later.
+  2. A loop round EACH obstacle on its own (each rack), driven as a DETOUR from the
+     point of the outer loop nearest to it: the robot goes round it and carries on
+     along the outer loop from where it left it. No crossing the arena to reach it
+     later. Each loop keeps as far from its obstacle as it can (up to ring_clearance)
+     while still passing between it and its neighbours (down to inner_min_clearance),
+     so the aisles between racks are driven too: one loop round all the racks together
+     would only be a second outer loop. Obstacles that stand closer together than
+     2 x inner_min_clearance share one loop; ones smaller than min_obstacle (a box)
+     get none.
   3. The outer loop starts at its corner nearest the robot and ends there.
   With a 5 x 4 m arena that is about a dozen waypoints instead of about fifty.
 
@@ -55,6 +60,8 @@ class LoopConfig:
     simplify: float = 0.20            # m, smart: largest gap between the polygon and the contour
     max_step: float = 1.5             # m, smart: longest stretch between two waypoints
     min_step: float = 0.4             # m, smart: waypoints closer than this are merged
+    inner_min_clearance: float = 0.3  # m, smart: closest a loop round ONE obstacle may pass
+    min_obstacle: float = 0.3         # m, smart: smaller obstacles (boxes) get no loop
 
 
 def _contours(mask):
@@ -331,7 +338,12 @@ def _polygon(grid, contour, cfg, ring):
                               max(1.0, eps_m / grid.res), True).reshape(-1, 2)
     if len(simple) < 3:
         simple = contour
-    xy = _to_world(grid, simple)
+    return _corners_to_waypoints(_to_world(grid, simple), cfg)
+
+
+def _corners_to_waypoints(xy, cfg):
+    """A polygon's corners (Nx2 world) as a counter-clockwise loop of waypoints: the
+    corners, plus points on sides longer than max_step; none closer than min_step."""
     if _signed_area(xy) < 0:
         xy = xy[::-1]
     out = []
@@ -359,6 +371,94 @@ def _nearest(pts, xy):
     return int(np.argmin(np.hypot(pts[:, 0] - xy[0], pts[:, 1] - xy[1])))
 
 
+def _obstacle_labels(grid, clear, cfg):
+    """The obstacles as labelled pieces (scan gaps of a cell or two joined) and which
+    of them are big enough for a loop of their own: (labels, n, big[label])."""
+    import cv2
+    blocked = (clear < 0.5 * grid.res).astype(np.uint8)
+    joined = cv2.dilate(blocked, np.ones((3, 3), np.uint8))
+    n, lab = cv2.connectedComponents(joined, connectivity=8)
+    lab = np.where(blocked > 0, lab, 0)
+    big = np.zeros(n, dtype=bool)
+    for k in range(1, n):
+        rr, cc = np.nonzero(lab == k)
+        if len(rr):
+            ext = math.hypot(rr.max() - rr.min() + 1, cc.max() - cc.min() + 1) * grid.res
+            big[k] = ext >= cfg.min_obstacle
+    return lab, n, big
+
+
+def _box_loop(grid, contour, cfg, reach, real_clear):
+    """The loop round an obstacle as the smallest rectangle round its ring: 4 corners
+    (a rack is long and thin). None if a corner or side would leave the floor the
+    robot can reach; the ring's polygon is used then."""
+    import cv2
+    (cx, cy), (w, h), ang = cv2.minAreaRect(contour.reshape(-1, 1, 2).astype(np.float32))
+    corners = cv2.boxPoints(((cx, cy), (w, h), ang))
+    xy = np.array([grid.cell_to_world(int(round(r)), int(round(c))) for c, r in corners])
+    safe = cfg.robot_radius + cfg.clearance_margin + 0.03
+    n = len(xy)
+    for k in range(n):
+        a, b = xy[k], xy[(k + 1) % n]
+        steps = max(2, int(np.hypot(*(b - a)) / grid.res) + 1)
+        for t in np.linspace(0.0, 1.0, steps):
+            r, c = grid.world_to_cell(*(a + t * (b - a)))
+            if not grid.inside(r, c) or not reach[r, c] or real_clear[r, c] < safe:
+                return None, 0.0
+    return _corners_to_waypoints(xy, cfg)
+
+
+def _clearance_without_small(grid, clear, cfg):
+    """Clearance [m] as if the small obstacles (boxes) were not there: the loops keep
+    their shape round the racks and walls instead of a notch at every box (Sendero
+    drives round the boxes; waypoints too close to one are dropped, plan_smart)."""
+    from main_ros.restock.grid import _distance_cells
+    lab, _n, big = _obstacle_labels(grid, clear, cfg)
+    small = (lab > 0) & ~big[lab]
+    if not small.any():
+        return clear
+    blocked = (clear < 0.5 * grid.res) & ~small
+    return _distance_cells(blocked) * grid.res
+
+
+def _obstacle_rings(grid, reach, clear, real_clear, start, cfg, ring):
+    """[(hole contour, clearance)]: one loop per big obstacle, at the largest
+    clearance (ring .. inner_min_clearance, 5 cm steps) at which the floor round it
+    is a ring of its own; obstacles never apart down there share one loop."""
+    import cv2
+    lab, _n, big = _obstacle_labels(grid, real_clear, cfg)
+    low = max(float(cfg.inner_min_clearance), cfg.robot_radius + 0.05)
+    levels = []
+    r = float(ring)
+    while r >= low - 1e-9:
+        levels.append(round(r, 3))
+        r -= 0.05
+    if not levels:
+        levels = [float(ring)]
+    out, done = [], set()
+    last = []
+    for r in levels:
+        mask = _start_component(reach & (clear >= r), grid, start)
+        last = []
+        for c, p in _contours(mask):
+            if p < 0 or len(c) < 3:
+                continue
+            inside = np.zeros(mask.shape, np.uint8)
+            cv2.drawContours(inside, [c.reshape(-1, 1, 2).astype(np.int32)], -1, 1, -1)
+            ids = {int(k) for k in np.unique(lab[inside > 0]) if k > 0 and big[k]}
+            if not ids:
+                continue
+            last.append((c, r, ids))
+            if len(ids) == 1 and not ids & done:
+                out.append((c, r))
+                done |= ids
+    for c, r, ids in last:                   # never apart: one loop round the group
+        if not ids & done:
+            out.append((c, r))
+            done |= ids
+    return out
+
+
 def plan_smart(grid, start, cfg):
     """The outer loop with a detour round each obstacle where the loop passes
     nearest to it: one continuous drive (layout: smart)."""
@@ -367,7 +467,8 @@ def plan_smart(grid, start, cfg):
     reach = np.isfinite(grid.path_lengths(start[:2], trav))
     if not reach.any():
         reach = trav
-    clear = grid.clearance(treat_unknown_as_obstacle=True)
+    real_clear = grid.clearance(treat_unknown_as_obstacle=True)
+    clear = _clearance_without_small(grid, real_clear, cfg)
     ring, mask = _pick_ring(reach, clear, cfg)
     info = {'loops': 0, 'sector_loops': 0, 'inner_loops': 0, 'length_m': 0.0,
             'ring_clearance': round(ring, 2), 'layout': 'smart'}
@@ -386,11 +487,12 @@ def plan_smart(grid, start, cfg):
 
     holes = []
     if cfg.inner_loops:
-        for c, p in found:
-            if p >= 0 and len(c) >= 3:
-                hp, hl = _polygon(grid, c, cfg, ring)
-                if len(hp) >= 3 and hl >= cfg.min_loop_length:
-                    holes.append((hp, hl))
+        for c, r in _obstacle_rings(grid, reach, clear, real_clear, start, cfg, ring):
+            hp, hl = _box_loop(grid, c, cfg, reach, real_clear)
+            if hp is None:
+                hp, hl = _polygon(grid, c, cfg, r)
+            if len(hp) >= 3 and hl >= cfg.min_loop_length:
+                holes.append((hp, hl))
 
     # the outer loop from its waypoint nearest the robot, counter-clockwise
     k0 = _nearest(outer, start[:2])
@@ -414,6 +516,26 @@ def plan_smart(grid, start, cfg):
         for _d, loop in sorted(detours.get(i, []), key=lambda t: t[0]):
             goals.extend(loop)
     goals.append(outer_poses[0])                 # the outer loop closed
+    safe = cfg.robot_radius + cfg.clearance_margin
+    kept = []
+    for g in goals:                              # not ON a box the loops ignored
+        r, c = grid.world_to_cell(g[0], g[1])
+        if grid.inside(r, c) and real_clear[r, c] <= safe and 0 < len(kept) < len(goals) - 1:
+            continue
+        if kept and math.hypot(g[0] - kept[-1][0], g[1] - kept[-1][1]) < 1e-6:
+            continue
+        kept.append(g)
+    goals = []
+    for g in kept:                               # links longer than max_step: split
+        if goals:
+            a = goals[-1]
+            d = math.hypot(g[0] - a[0], g[1] - a[1])
+            parts = int(math.ceil(d / max(cfg.max_step, 0.2) - 1e-9))
+            yaw = math.atan2(g[1] - a[1], g[0] - a[0])
+            for j in range(1, parts):
+                goals.append((a[0] + (g[0] - a[0]) * j / parts,
+                              a[1] + (g[1] - a[1]) * j / parts, yaw))
+        goals.append(g)
     info.update(loops=1 + len(holes), inner_loops=len(holes),
                 length_m=round(outer_len + sum(hl for _h, hl in holes), 2))
     return goals, info

@@ -13,15 +13,18 @@
 
 map_quality:                 # stage 2 (optional): improve the map, find markers and logos
   # layout smart (restock/loop_tour.py): ONE loop round the arena along the walls, with
-  # a detour round every obstacle where the loop passes nearest to it, then back to the
-  # start. The arena was mapped in stage 1, so passing any place again closes loops:
-  # no need for many small loops. Waypoints only at the loop's corners (and every
-  # max_step m on long sides). layout sectors: the old tour (sector loops + big loop).
+  # a detour round EACH rack where the loop passes nearest to it (a rectangle, through
+  # the aisles between racks), then back to the start. The arena was mapped in stage 1,
+  # so passing any place again closes loops. Waypoints only at the loops' corners (and
+  # every max_step m on long sides). layout sectors: the old tour (sector loops + big loop).
   profile: patrol            # Sendero profile of the tour (sendero_puzzlebot.yaml)
   layout: smart              # smart | sectors
   simplify: 0.20             # m, smart: how far the loop's polygon may cut its contour
   max_step: 1.5              # m, smart: longest stretch between two waypoints
   min_step: 0.4              # m, smart: waypoints closer than this are merged
+  inner_min_clearance: 0.3   # m, smart: closest a loop round one rack may pass it (racks
+                             # closer together than twice this share one loop)
+  min_obstacle: 0.3          # m, smart: smaller obstacles (boxes) get no loop of their own
   loop_size: 1.6             # m, sectors only: longest sector loop (0 = only the big loop)
   outer_loop: true           # sectors only: after the sectors, one loop round the arena
   inner_loops: true          # also loop round the obstacles inside the arena
