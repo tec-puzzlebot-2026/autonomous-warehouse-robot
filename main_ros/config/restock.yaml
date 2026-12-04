@@ -196,9 +196,9 @@ restock:
   # wins over what stage 2 saved. {} = only what the logo detector sees. Real robot:
   # program_manager.yaml restock_overrides (empty there).
   fixed_logos:
-    soriene: [x, y]
-    emezon: [x, y]
-    walnut: [x, y]
+    soriene: [4.21, 2.57]
+    emezon: [4.21, 2.05]
+    walnut: [4.21, 1.52]
   # squaring up in front of the trailer: odometry = turn - drive - turn to the entrance
   # pose (break-away turns); sendero = its Align action (slow turns stall the sim base)
   dock_align_mode: odometry
