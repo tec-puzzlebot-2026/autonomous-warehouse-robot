@@ -151,6 +151,11 @@ class RestockSettings:
     dock_spot_across_m: float = 0.18
     dock_spot_range_frac: float = 0.40
     dock_spot_along_min_m: float = 0.12
+    # First look finds no box in that band, but the same box steadily beside it (the
+    # spotting bearing was off, e.g. spotted while turning): take that box instead, once,
+    # if it stands at most this far from where ours was spotted. Any box will do: its QR
+    # code decides where it goes.
+    dock_reanchor_m: float = 0.70
     # 'turn to the box in the image': only toward a box this close in bearing to ours
     dock_hint_deg: float = 15.0
     dock_roll_m: float = 0.04          # after the first look: this close to the face line
@@ -461,7 +466,8 @@ class RestockCore:
     def _new_dock():
         """State of the vision docking of the current box (box_dock.py)."""
         return {'moves': 0, 'backoffs': 0, 'turns': 0, 'line': None, 'line_map': None,
-                'qr': {}, 'lidar': None, 'gap': None, 'map_yaw': None, 'spot': None}
+                'qr': {}, 'lidar': None, 'gap': None, 'map_yaw': None, 'spot': None,
+                'reanchors': 0}
 
     def _vision_mode(self):
         return str(self.s.approach_mode).lower() == 'vision'
@@ -2030,6 +2036,8 @@ class RestockCore:
             self._box_end('lost', f'the box measured from the Sendero stop is not there '
                                   f'({why})')
             return
+        if stage == 'far' and others and self._reanchor():
+            return
         pose = self.p.slam_pose()
         if turn is not None and abs(turn) > math.radians(6) and self.dock['turns'] < 2:
             self.dock['turns'] += 1
@@ -2059,6 +2067,49 @@ class RestockCore:
                         lambda r: self._box_end('failed', r), 'dock: back off')
             return
         self._box_end('lost', f'the camera does not find the box in front of the robot ({why})')
+
+    def _reanchor(self):
+        """First look: no box inside the band where ours was spotted, but one box seen
+        steadily beside it (self._gate_misses: along/across of every box seen, against the
+        spotting ray). Take that box as ours, once, and look again. False if the boxes seen
+        do not agree on one place, it is too far from the spot, it lies in the drop zone,
+        or another box we handled stands there."""
+        box, st = self.box, self.s
+        spot, misses = self.dock.get('spot'), list(self._gate_misses or [])
+        if spot is None or self.dock.get('reanchors', 0) >= 1 or len(misses) < st.dock_min_frames:
+            return False
+        # the largest group of sightings within 8 cm of each other: one box, not neighbours
+        groups = [[m for m in misses if math.hypot(m[0] - c[0], m[1] - c[1]) <= 0.08]
+                  for c in misses]
+        best = max(groups, key=len)
+        if len(best) < st.dock_min_frames:
+            return False
+        al = float(np.median([m[0] for m in best]))
+        ac = float(np.median([m[1] for m in best]))
+        sx, sy, ux, uy, _, _, _ = spot
+        nx, ny = sx + al * ux - ac * uy, sy + al * uy + ac * ux
+        if math.hypot(nx - sx, ny - sy) > st.dock_reanchor_m:
+            return False
+        dz = self.world.drop_zone if self.world is not None else None
+        if dz is not None and dz.contains(nx, ny):
+            return False
+        if any(b is not box and b.status in ('carried', 'in_dock', 'delivered', 'on_floor')
+               and math.hypot(b.x - nx, b.y - ny) < 0.15 for b in self.boxes):
+            return False
+        self.dock['reanchors'] += 1
+        self._event(f'{box.id}: no box where it was spotted, but one stands '
+                    f'{100 * al:+.0f} cm along / {100 * ac:+.0f} cm across ({len(best)} '
+                    f'frames): docking to that one')
+        box.x, box.y = nx, ny
+        here = self.p.slam_pose()
+        if here is not None:
+            dx, dy = nx - here[0], ny - here[1]
+            r = math.hypot(dx, dy)
+            if r > 1e-3:
+                self.dock['spot'] = (nx, ny, dx / r, dy / r, r, here[0], here[1])
+        self.dock['others'] = []
+        self._goto('BOX_LOOK', stage='far')
+        return True
 
     # ── what next after a look ───────────────────────────────────────────
     def _dock_decide(self, stage):
