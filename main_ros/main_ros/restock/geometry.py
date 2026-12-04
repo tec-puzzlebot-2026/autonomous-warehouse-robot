@@ -110,6 +110,12 @@ class BoxSpec:
     depth: float = 0.10
     height: float = 0.12
     level_heights: tuple = (0.0, 0.19, 0.38)
+    # Every box is on THIS level, whatever the image says (-1 = read it from the image).
+    # The floor and a low shelf are a couple of cm apart, which no camera tells apart
+    # reliably from across the arena, and the forklift's height comes from the level: one
+    # wrong reading and the forks hit the rack instead of entering the box. Where every
+    # box of a run sits on the same level, saying so here is what makes the pick safe.
+    force_level: int = -1
 
 
 @dataclass
@@ -121,6 +127,14 @@ class BoxSighting:
     level: int                   # 0 floor, 1, 2
     distance: float              # horizontal distance robot -> visible face [m]
     bearing: float               # in the robot frame [rad]
+
+
+def level_of(bottom_z, spec=BoxSpec()):
+    """The level of a box whose bottom is `bottom_z` m above the floor: spec.force_level
+    when it is set, else the nearest of spec.level_heights."""
+    if int(spec.force_level) >= 0:
+        return min(int(spec.force_level), len(spec.level_heights) - 1)
+    return int(np.argmin([abs(bottom_z - h) for h in spec.level_heights]))
 
 
 def locate_box(cam, robot_pose, image_box, spec=BoxSpec()):
@@ -137,7 +151,7 @@ def locate_box(cam, robot_pose, image_box, spec=BoxSpec()):
     face = cam.point_base(u_mid, 0.5 * (y1 + y2), depth)
     bottom = cam.point_base(u_mid, y2, depth)
     bottom_z = float(bottom[2] + cam.base_height)
-    level = int(np.argmin([abs(bottom_z - h) for h in spec.level_heights]))
+    level = level_of(bottom_z, spec)
     dist = math.hypot(face[0], face[1])
     bearing = math.atan2(face[1], face[0])
     # The visible face is half a box in front of the center.

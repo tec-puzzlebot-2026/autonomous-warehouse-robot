@@ -213,6 +213,7 @@ class RestockSettings:
     box_depth: float = 0.10
     box_height: float = 0.12
     level_heights: tuple = (0.0, 0.19, 0.38)
+    force_level: int = -1              # every box on this level (-1 = read it per box)
     # Vision timing.
     look_settle_s: float = 0.6         # after stopping / enabling, before frames count
     look_s: float = 2.0                # far box detector at a viewpoint
@@ -317,7 +318,7 @@ class RestockSettings:
     @property
     def spec(self):
         return G.BoxSpec(self.box_width, self.box_depth, self.box_height,
-                         tuple(self.level_heights))
+                         tuple(self.level_heights), int(self.force_level))
 
 
 @dataclass
@@ -743,6 +744,10 @@ class RestockCore:
         w = self.world
         self._apply_fixed_logos(w)
         missing = [c for c in self.s.companies if c not in w.docks]
+        if int(self.s.force_level) >= 0:
+            lv = int(self.s.force_level)
+            self._event(f'force_level {lv}: every box is taken to be on level {lv} '
+                        f'({100 * self._level_z(lv):.0f} cm), the camera is not asked')
         self._event(f'mission folder {self.folder}: {len(w.markers)} markers, '
                     f'docks {sorted(w.docks)}' + (f', NO dock for {missing}' if missing else '')
                     + (f', drop zone at ({w.drop_zone.center[0]:.2f}, '
@@ -2016,6 +2021,8 @@ class RestockCore:
         level close in height (floor vs the 2 cm shelf: too close to tell from far away),
         at the face's final place; else None."""
         box = self.box
+        if int(self.spec.force_level) >= 0:
+            return None               # the level is fixed (force_level): nothing to tell
         verr = {}
         for k, hgt in enumerate(self.spec.level_heights):
             if abs(hgt - z) > 0.06:

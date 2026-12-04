@@ -287,3 +287,19 @@ def test_logo_detector_runs_for_the_whole_tour():
     assert p.switches == [('logos', True)]
     tour.finish_early()
     assert p.switches[-1] == ('logos', False)
+
+
+def test_force_level_puts_every_box_on_one_level():
+    import yaml as _yaml
+    from pathlib import Path
+    from main_ros.restock.geometry import BoxSpec, level_of
+    heights = (0.0, 0.02, 0.20)
+    auto = BoxSpec(level_heights=heights)
+    assert level_of(0.004, auto) == 0 and level_of(0.018, auto) == 1   # 2 cm apart
+    fixed = BoxSpec(level_heights=heights, force_level=1)
+    for z in (0.0, 0.004, 0.018, 0.20):          # whatever the image says: shelf 1
+        assert level_of(z, fixed) == 1
+    assert level_of(0.0, BoxSpec(level_heights=heights, force_level=9)) == 2   # clamped
+    cfg = _yaml.safe_load(open(Path(__file__).resolve().parents[1]
+                               / 'config' / 'restock.yaml'))['restock']
+    assert cfg['force_level'] == 1               # the arena's boxes are on shelf 1

@@ -160,6 +160,14 @@ restock:
                              # MEASURE the real box
   level_heights: [0.0, 0.02, 0.20]   # floor, rack shelf 1, rack shelf 2 (the forklift
                                      # bench's rack; pick_back picks floor and shelf 1)
+  # EVERY box is on this level, whatever the camera reads (-1 = one reading per box):
+  #   0 = floor, 1 = rack shelf 1 (20 mm), 2 = rack shelf 2
+  # The forklift's height comes from the level (forklift/pick_*.json floor_level_mm /
+  # first_level_mm), and the floor and shelf 1 are only 2 cm apart: from across the arena
+  # no camera tells them apart, and reading "floor" for a box on the shelf sends the forks
+  # 20 mm too low, into the rack instead of under the box. When every box of a run sits on
+  # the same level, say which here and the pick cannot get it wrong.
+  force_level: 1             # the arena's boxes are all on rack shelf 1
 
   # ── vision timing ─────────────────────────────────────────────────────────
   look_settle_s: 0.6         # after stopping / switching a detector, before frames count
