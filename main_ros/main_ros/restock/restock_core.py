@@ -63,7 +63,8 @@ from dataclasses import asdict, dataclass, field
 from main_ros.restock import box_dock as BD
 from main_ros.restock import geometry as G
 from main_ros.restock import mission_store as ms
-from main_ros.restock.docks import Dock, find_docks, find_openings, free_area_near
+from main_ros.restock.docks import (Dock, find_docks, find_openings, free_area_near,
+                                    recess_depth, wall_normal)
 from main_ros.restock.zones import (DROP_ZONE, open_direction, Zone, ZoneConfig, drop_zone,
                                     zones_from_markers)
 from main_ros.restock.geometry import wrap
@@ -227,10 +228,15 @@ class RestockSettings:
     # from where the robot stands (after turning to the pose's heading)
     opening_near_m: float = 0.40
     logo_scan_deg: float = 25.0        # no logo in view: look this much left, then right
-    # Logos placed by hand, {company: [x, y]} on the map (the robot starts every mapping
-    # at the map origin, so they stay put): each one's dock is found from the map at LOAD
-    # and wins over what stage 2 saved. Empty = only what the logo detector saw.
+    # Logos placed by hand, {company: [x, y] or [x, y, facing_deg]} on the map (the robot
+    # starts every mapping at the map origin, so they stay put). Each company's dock is
+    # built from its logo alone: the opening fixed_dock_offset_m to the logo's RIGHT
+    # (facing the wall, facing_deg = the direction into the wall; without it, from the
+    # map's wall). It replaces what stage 2 saved, and the logo is not checked on site.
     fixed_logos: dict = field(default_factory=dict)
+    fixed_dock_offset_m: float = 0.32  # logo center -> opening center, along the wall
+    fixed_dock_width_m: float = 0.40
+    fixed_dock_depth_m: float = 0.50   # used when the map does not show the trailer's depth
     # The far box detector runs the whole restocking (not only at the viewpoints).
     boxes_always_on: bool = True
     # Debug (launch vision_debug:=true): every detector on the whole time, so the
@@ -439,6 +445,7 @@ class RestockCore:
                 setattr(rc, k, math.radians(v) if k == 'fov' and v > 3.2 else v)
         self.route_cfg = rc
         self.world = None
+        self.fixed_docks = set()                # companies whose dock is from fixed_logos
         self.route = []
         self.route_info = {}
         self.idx = 0                            # next viewpoint
@@ -756,33 +763,53 @@ class RestockCore:
             self._goto('LOCALIZE')
 
     def _apply_fixed_logos(self, w):
-        """fixed_logos (restock.yaml): each company's dock found from its hand-placed
-        logo on this map; it replaces the dock stage 2 saved. A logo whose dock is not
-        found on the map leaves that company as it was (saved dock, or read on site)."""
-        fixed = {}
-        for company, xy in (self.s.fixed_logos or {}).items():
+        """fixed_logos (restock.yaml): each company's dock built from its hand-placed
+        logo: the opening fixed_dock_offset_m to the logo's right, facing the wall. It
+        replaces the dock stage 2 saved, and its logo is never checked on site."""
+        self.fixed_docks = set()
+        for company, v in (self.s.fixed_logos or {}).items():
             c = str(company).strip().lower()
             try:
-                fixed[c] = (float(xy[0]), float(xy[1]))
+                lx, ly = float(v[0]), float(v[1])
+                facing = math.radians(float(v[2])) if len(v) > 2 else None
             except (TypeError, ValueError, IndexError):
-                self._event(f'fixed_logos: {company}: {xy} is not [x, y]: ignored')
-        if not fixed:
-            return
-        found = find_docks(w.grid, fixed)
-        for c, xy in fixed.items():
-            d = found.get(c)
+                self._event(f'fixed_logos: {company}: {v} is not [x, y] or [x, y, deg]: '
+                            'ignored')
+                continue
+            d = self._fixed_dock(w.grid, c, lx, ly, facing)
             if d is None:
-                self._event(f'fixed_logos: no dock opening found by the {c} logo at '
-                            f'({xy[0]:.2f}, {xy[1]:.2f}): '
-                            + ('the saved dock is kept' if c in w.docks
-                               else 'its logo is read on site'))
+                self._event(f'fixed_logos: {c}: no wall by the logo at ({lx:.2f}, {ly:.2f}) '
+                            'on the map: give its facing_deg ([x, y, deg])')
                 continue
             w.docks[c] = d
-            w.logos[c] = (xy[0], xy[1], None)
+            w.logos[c] = (lx, ly, None)
+            self.fixed_docks.add(c)
             self._event(f'fixed_logos: the {c} dock at ({d.entrance[0]:.2f}, '
-                        f'{d.entrance[1]:.2f}) (logo at {xy[0]:.2f}, {xy[1]:.2f})')
-        if found:
+                        f'{d.entrance[1]:.2f}, {math.degrees(d.entrance[2]):.0f} deg), '
+                        f'{d.depth:.2f} m deep (logo at {lx:.2f}, {ly:.2f})')
+        if self.fixed_docks:
             self._save_docks()
+
+    def _fixed_dock(self, grid, company, lx, ly, facing=None):
+        """The Dock to the right of a logo at (lx, ly) on the wall, facing `facing`
+        (into the wall; None: the map's wall there, snapped to 90 deg)."""
+        if facing is None:
+            normal = wall_normal(grid, (lx, ly))
+            if normal is None:
+                return None
+            facing = wrap(round(wrap(normal + math.pi) / (math.pi / 2)) * (math.pi / 2))
+        cf, sf = math.cos(facing), math.sin(facing)
+        right = (math.cos(facing - math.pi / 2), math.sin(facing - math.pi / 2))
+        off = self.s.fixed_dock_offset_m
+        mouth = (lx + off * right[0], ly + off * right[1])
+        depth = recess_depth(grid, mouth, facing)
+        if depth < 0.25:                         # the trailer not on the map: assume it
+            depth = self.s.fixed_dock_depth_m
+        stand = self.s.dock_entrance_standoff_m
+        entrance = (mouth[0] - stand * cf, mouth[1] - stand * sf, facing)
+        go_in = min(0.6 * depth, 0.6)
+        inside = (mouth[0] + go_in * cf, mouth[1] + go_in * sf, facing)
+        return Dock(company, entrance, inside, self.s.fixed_dock_width_m, depth, (lx, ly))
 
     def _enter_DEBUG_CARRY(self):
         """deliver_only: a box of debug_carry 'on the forks' (none really), the lift up
@@ -2651,7 +2678,7 @@ class RestockCore:
                        still_since=self.p.now())
         self.detail = f'{box.id}: carrying it to the {d.company} dock'
         self._nav(d.entrance, self.s.profile_carrying,
-                  lambda: self._goto('CONFIRM_LOGO', dock=d.company, tried=tried),
+                  lambda: self._at_dock(d.company, tried),
                   lambda r: self._hold_error(f'{box.id}: cannot reach the dock ({r})',
                                              'DELIVER_GO', dock=d.company, tried=tried),
                   'to the dock')
@@ -2713,7 +2740,7 @@ class RestockCore:
         if self.phase == 'DELIVER_GO':              # a known dock: check its logo, square up
             dock = ph['dock']
             where = f'the {dock} dock entrance'
-            after = lambda: self._goto('CONFIRM_LOGO', dock=dock, tried=tried)  # noqa: E731
+            after = lambda: self._at_dock(dock, tried)  # noqa: E731
         else:
             o = ph['opening']
             where = 'the pose in front of the opening'
@@ -2787,8 +2814,20 @@ class RestockCore:
         else:
             self._goto('OPENING_GO', tried=tried)
 
+    def _at_dock(self, dock, tried=()):
+        """At a dock's entrance: square up, after checking its logo (not for a dock
+        from fixed_logos: it is known for certain)."""
+        if dock in self.fixed_docks:
+            self._goto('DOCK_ALIGN', dock=dock)
+        else:
+            self._goto('CONFIRM_LOGO', dock=dock, tried=tried)
+
     def _enter_CONFIRM_LOGO(self, dock=None, tried=()):
-        self.ph.update(dock=dock or self.box.company, tried=list(tried))
+        dock = dock or self.box.company
+        if dock in self.fixed_docks:              # fixed_logos: known, nothing to check
+            self._goto('DOCK_ALIGN', dock=dock)
+            return
+        self.ph.update(dock=dock, tried=list(tried))
         self.detail = f'{self.box.id}: confirming the {dock} logo'
         self._start_look(('logos',), self.s.logo_look_s)
 
@@ -2820,7 +2859,7 @@ class RestockCore:
         nxt = min(left, key=lambda d: math.hypot(d.entrance[0] - here[0], d.entrance[1] - here[1]))
         dock = nxt
         self._nav(dock.entrance, self.s.profile_carrying,
-                  lambda: self._goto('CONFIRM_LOGO', dock=dock.company, tried=tried),
+                  lambda: self._at_dock(dock.company, tried),
                   lambda r: self._goto('FLOOR_GO', why=f'other dock unreachable ({r})'),
                   'to the next dock')
 
