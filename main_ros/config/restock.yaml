@@ -165,7 +165,7 @@ restock:
   acquire_s: 1.5             # near box detector after the approach
   logo_look_s: 1.5           # logo check at a dock entrance
   qr_pair_dt: 0.3            # s, a QR and the box outline must come from about the same frame
-  logo_min_conf: 0.6
+  logo_min_conf: 0.4         # sim (Isaac's logos score low); real: restock_overrides 0.80
   require_logo: false        # true: never enter a dock whose logo was not seen
   # Where boxes go: docks = the company's dock (the drop zone when it has none or the QR
   # cannot be read); drop_zone = every box to the drop zone (zones, below).

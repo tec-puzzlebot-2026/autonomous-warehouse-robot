@@ -58,6 +58,9 @@ modes:
       # Detector models: file names in main_ros/main_ros/vision/models/ (found from
       # where main_ros is installed). onnxruntime on the Spark.
       logo_model: logos_yolo11n.onnx
+      # Sim only: Isaac's emezon logo scores 0.4-0.6 (real camera: 0.8+), so the logo
+      # network keeps from 35 % here; restocking counts a logo from 40 % (restock.yaml).
+      logo_conf: 0.35
       box_far_model: boxes_seg_v1.onnx
       box_near_model: boxes_seg_v2.onnx
   real:                     # Jetson Nano on the robot
@@ -345,7 +348,7 @@ steps:
     modes: [sim]                 # real robot: inside vision_gpu (below)
     stage: quality
     critical: false
-    cmd: "ros2 run main_ros logo_detector --ros-args -p model:={logo_model} -p image_topic:={image_topic} -p max_rate_hz:=2.0 -p use_sim_time:={use_sim_time}"
+    cmd: "ros2 run main_ros logo_detector --ros-args -p model:={logo_model} -p image_topic:={image_topic} -p max_rate_hz:=2.0 -p conf:={logo_conf} -p use_sim_time:={use_sim_time}"
     ready:
       - message: /logo_detector/status
     timeout_s: 60
