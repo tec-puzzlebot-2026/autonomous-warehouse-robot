@@ -2127,7 +2127,7 @@ class RestockCore:
                 self._goto('BOX_MOVE', a_goal=a_pre)
             return
         if box.company is None:
-            self._read_company()
+            self._read_company(final=False)
         ok_in = abs(e) <= st.dock_in_m and abs(psi) <= math.radians(st.dock_in_deg)
         if ok_in and a - a_hand < st.dock_roll_min_m and \
                 (abs(e) > 0.006 or abs(psi) > math.radians(2.5)):
@@ -2142,13 +2142,47 @@ class RestockCore:
                         f'follower corrects on the way)')
             self._roll(a_hand, 'pick')
 
-    def _read_company(self):
+    def _close_qr_votes(self):
+        """Votes from the QR codes read since this phase began, from close up in front
+        of the box (rolling in, picking): in each frame the largest code near the middle
+        of the image, which is ours (a neighbour's is off to the side)."""
+        if not self.dock:
+            return 0
+        n = 0
+        for _, d in self._messages('qr'):
+            width = float((d.get('frame') or [640, 480])[0])
+            best = None
+            for c in d.get('codes') or []:
+                txt = str(c.get('text', '')).strip().lower()
+                pts = c.get('corners') or []
+                if txt not in self.s.companies or len(pts) < 4:
+                    continue
+                us = [q[0] for q in pts]
+                cu, size = sum(us) / len(us), max(us) - min(us)
+                if abs(cu - 0.5 * width) > 0.25 * width:
+                    continue
+                if best is None or size > best[1]:
+                    best = (txt, size)
+            if best is not None:
+                self.dock['qr'][best[0]] = self.dock['qr'].get(best[0], 0) + 1
+                n += 1
+        return n
+
+    def _read_company(self, final=True):
+        """The box's company from the QR votes. final=False (the look at the pre-pose):
+        no votes yet decides nothing - the code is read again from closer, while rolling
+        in and during the pick, where it is twice as large in the image."""
         box = self.box
         votes = self.dock.get('qr') or {}
         fallback = str(self.s.no_qr_company or '').strip().lower()
         if votes:
             box.company = max(votes, key=votes.get)
             self._event(f'{box.id}: QR "{box.company}"')
+        elif not final:
+            if not self.dock.get('qr_deferred'):
+                self.dock['qr_deferred'] = True
+                self._event(f'{box.id}: QR code not read yet: reading it from closer, '
+                            f'while rolling in and during the pick')
         elif fallback in self.s.companies:
             box.company = fallback
             self._event(f'{box.id}: no QR code read on the front face: picked anyway, it '
@@ -2200,7 +2234,11 @@ class RestockCore:
 
     def _enter_BOX_ROLL(self, a_goal, then='pick'):
         st = self.s
-        self._vision()                              # the models only run in the looks
+        if then == 'pick' and self.box.company is None:
+            self._vision('qr')                      # the company: read from closer
+            self.ph['look_from'] = self.p.now()
+        else:
+            self._vision()                          # the models only run in the looks
         odom = self._odom()
         a, _, _ = BD.line_coords(odom, self.dock['line'])
         if a < a_goal - 0.005 and then == 'pick':
@@ -2253,8 +2291,13 @@ class RestockCore:
                 self._goto('BOX_LOOK', stage='near')
             else:
                 if box.company is None:
-                    self._read_company()
-                self._vision()
+                    self._close_qr_votes()
+                    if self.dock.get('qr'):
+                        self._read_company()
+                if box.company is None:
+                    self._vision('qr')              # still unknown: read during the pick
+                else:
+                    self._vision()
                 self._goto('PICK')
             return
         self.p.send_velocity(v, w)
@@ -2500,12 +2543,17 @@ class RestockCore:
             if fit is not None:
                 gap = max(0.0, fit[0] - self.s.robot_front_x)
         box.picks += 1
+        self.ph['look_from'] = self.p.now()        # QR codes read during the pick
         self.detail = f'{box.id}: PickBox (forklift), attempt {box.picks}'
         self._await(self.p.pick(box.id, box.level, self._face_pose(box), gap),
                     self.s.pick_timeout_s, self._picked, self._pick_failed, f'{box.id} PickBox')
 
     def _picked(self):
         box = self.box
+        if box.company is None and self.dock:
+            self._close_qr_votes()
+            self._read_company()                    # final: the fallback if still unread
+            self._vision()
         box.status = 'carried'
         self.p.set_carrying(True)
         self._event(f'{box.id}: picked')
