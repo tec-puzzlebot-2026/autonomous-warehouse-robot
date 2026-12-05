@@ -48,5 +48,5 @@
   "allow_vertical_crop": true,
   "check_ir_during_insertion": false,
   "min_reverse_speed_mps": 0.04,
-  "min_drive_speed_mps": 0.04
+  "min_drive_speed_mps": 0.06
 }
