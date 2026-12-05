@@ -71,3 +71,18 @@ def test_moving_again_cancels_the_push():
     n.sent.clear()
     run(n, 1., -.05, -.05, .12)                  # the push worked: it moves
     assert all(lin == -.05 for lin, _ in n.sent)
+
+
+def test_an_insertion_stall_reports_where_the_tips_stand():
+    pb, n = node()
+    n.phase = 'insertando'
+    n.cfg = mock.MagicMock(fork_reach_m=.1799)
+    n.target_forward, n.target_lateral, n.travel = .296, -.003, .1191
+    run(n, (pb.MAX_KICKS + 2) * (pb.STALL_S + pb.KICK_S), .06, 0., .082)
+    assert len(n.aborted) == 1 and 'empujes' in n.aborted[0]
+    assert 'puntas +3 mm de la cara' in n.aborted[0] and 'lateral RGB -3 mm' in n.aborted[0]
+
+
+def test_a_retreat_stall_has_no_tip_note():
+    pb, n = node()
+    assert n.stall_note() == ''
