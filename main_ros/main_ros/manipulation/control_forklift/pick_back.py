@@ -220,35 +220,16 @@ class PhysicalPickBack(Node):
         if self.stall_since is not None and now-self.stall_since > STALL_S:
             if self.kicks >= MAX_KICKS:
                 self.abort(f"{self.phase}: la base no se mueve tras {MAX_KICKS} empujes "
-                           f"({room*100:.1f} cm por recorrer{self.stall_note()})")
+                           f"({room*100:.1f} cm por recorrer)")
                 return False
             self.kicks += 1
             self.kick_until, self.stall_since = now+KICK_S, None
             self.get_logger().warning(
-                f"{self.phase}: la base no se mueve ({room*100:.1f} cm por recorrer"
-                f"{self.stall_note()}): empuje {self.kicks}/{MAX_KICKS}")
+                f"{self.phase}: la base no se mueve ({room*100:.1f} cm por recorrer): "
+                f"empuje {self.kicks}/{MAX_KICKS}")
             return self.drive_unstuck(linear, angular, speed, room)
         self.drive_command(linear, angular)
         return True
-
-    def stall_note(self):
-        """Where the fork tips stand when the base stalls while inserting: relative to the
-        box face measured before moving (+ = inside the box) and with the lift height.
-        A stall with the tips at the face (about -10..+20 mm) is the forks meeting the
-        pallet (runner or crossbar) - a height or lateral misfit that pushes cannot fix;
-        a stall deep inside is traction. Empty outside the insertion."""
-        cfg, face = getattr(self, "cfg", None), getattr(self, "target_forward", None)
-        if getattr(self, "phase", "") != "insertando" or cfg is None or face is None:
-            return ""
-        tip = cfg.fork_reach_m + getattr(self, "travel", 0.)
-        note = f"; puntas {1000*(tip-face):+.0f} mm de la cara"
-        height = self.fresh("height", .8) if hasattr(self, "samples") else None
-        if height is not None and math.isfinite(height.data):
-            note += f", elevador {height.data:.1f} mm"
-        lateral = getattr(self, "target_lateral", None)
-        if lateral is not None:
-            note += f", lateral RGB {1000*lateral:+.0f} mm"
-        return note
 
     def abort(self, reason):
         self.drive_command()
