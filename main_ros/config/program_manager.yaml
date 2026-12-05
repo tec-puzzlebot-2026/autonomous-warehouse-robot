@@ -445,7 +445,7 @@ steps:
   - name: sim_forklift
     modes: [sim]
     stage: restocking
-    cmd: "ros2 run main_ros sim_forklift --ros-args -p use_sim_time:={use_sim_time}"
+    cmd: "ros2 run main_ros sim_forklift --ros-args -p use_sim_time:={use_sim_time} -p tolerance_mm:=0.25"
     ready:
       - message: /forklift/current_height_mm
     timeout_s: 30
