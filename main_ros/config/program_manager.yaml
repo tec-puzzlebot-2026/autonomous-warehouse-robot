@@ -236,6 +236,17 @@ steps:
     timeout_s: 180
     hint: "Open Isaac Sim, load the warehouse and press Play."
 
+  # Simulation: hold the forks clear of the floor throughout mapping and navigation.
+  # The teammate's measured bench initializes the lift to 12 mm.
+  - name: sim_forklift
+    modes: [sim]
+    stage: core
+    cmd: "ros2 run main_ros sim_forklift --ros-args -p use_sim_time:={use_sim_time} -p tolerance_mm:=0.25 -p startup_height_mm:=12.0"
+    ready:
+      - message: /forklift/ready
+    timeout_s: 90
+    hint: "Isaac must be playing; check /joint_states, the lift graph and /forklift/state."
+
   # ── real robot: Hackerboard (micro-ROS), RPLidar and the velocity relay ──
   # The Jetson bringup script (main_ros/utils/scripts/jetson_bringup_script.py);
   # the camera is started below by the camera step, so --no-camera.
@@ -438,18 +449,6 @@ steps:
     ready:
       - node: /qr_reader
     timeout_s: 60                # 20 s was too short on the Nano with vision loaded
-
-  # The forklift teammate's PickBox / SetDownBox server. Until it exists, the
-  # placeholder answers after a few seconds (failures can be injected to test).
-  # Sim: the lift in Isaac (sim_forklift stands in for the Tang + forklift_operate).
-  - name: sim_forklift
-    modes: [sim]
-    stage: restocking
-    cmd: "ros2 run main_ros sim_forklift --ros-args -p use_sim_time:={use_sim_time} -p tolerance_mm:=0.25"
-    ready:
-      - message: /forklift/current_height_mm
-    timeout_s: 30
-    hint: "Isaac: the ROS2_Forklift graph (/forklift/joint_command) and /joint_states with the forklift slide joints."
 
   # Real: the lift. forklift_controller owns the Tang's serial port (it is not a ROS
   # node: ready once its socket exists); forklift_operate is the ROS side
