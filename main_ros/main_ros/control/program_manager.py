@@ -545,6 +545,9 @@ class ProgramManager(Node):
         self._use_mission_folder(folder)
         text = (f'{folder} (markers {info["markers"]}, zones {info["zones"]}, '
                 f'docks {info["docks"]}'
+                + (f' ({", ".join(info["docks_kept_live"])} as found live while mapping)'
+                   if info.get('docks_kept_live') else '')
+                + (f', logos {info["logos"]}' if info.get('logos') is not None else '')
                 + (f', NO dock for {info["missing_docks"]}' if info['missing_docks'] else '')
                 + ('' if info['session'] else ', no Planisferio session!') + ')')
         if not info['markers']:

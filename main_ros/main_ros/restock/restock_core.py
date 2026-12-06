@@ -283,6 +283,14 @@ class RestockSettings:
     debug_carry_height_mm: float = 31.0
     # Box selection.
     max_far_range: float = 3.0         # m, farther sightings are ignored (seen again later)
+    # A box spotted while driving (the image and the pose not taken at the same instant,
+    # the robot turning): stop and look again standing still before going for it.
+    confirm_spot_while_driving: bool = True
+    # A rack box's face from the map is turned toward the robot that sees it (a rack open
+    # on both sides: the far side is never the one seen), unless seen nearly side-on.
+    face_toward_viewer: bool = True
+    flip_margin_deg: float = 15.0
+    pose_wait_s: float = 3.0           # a look whose pose is stale waits this long for one
     # A navigation goal the robot does not move for this long is given up (retried
     # once): Sendero holding a goal without driving never blocks restocking. 0 = off.
     nav_stall_s: float = 25.0
@@ -1144,7 +1152,7 @@ class RestockCore:
         confidence stops the patrol here and starts its box task."""
         if not (self.s.boxes_always_on and self.s.watch_while_driving):
             return
-        if now < self.ph.get('watch_next', 0.0):
+        if now < self.ph.get('watch_next', 0.0) or now < getattr(self, '_spot_quiet_until', 0.0):
             return
         self.ph['watch_next'] = now + 0.5
         box = self._pick_far_box()
@@ -1156,14 +1164,23 @@ class RestockCore:
         except Exception:                      # noqa: BLE001
             pass
         self.p.cancel_motion()
+        if self.s.confirm_spot_while_driving:
+            # placed with the pose of a moving (often turning) robot: decimetres off.
+            # Stand still and look again; the box task starts from that sighting.
+            self._event(f'box seen while driving at ({box.x:.2f}, {box.y:.2f}): stopping '
+                        f'to place it standing still (viewpoint {self.idx + 1})')
+            self._goto('PATROL_LOOK', confirm=True)
+            return
         self.boxes.append(box)
         self.box = box
         self._event(f'{box.id} spotted while driving at ({box.x:.2f}, {box.y:.2f}), level '
                     f'{box.level}: patrol paused at viewpoint {self.idx + 1}')
         self._goto('APPROACH')
 
-    def _enter_PATROL_LOOK(self):
-        self.detail = f'Patrol: looking for boxes at viewpoint {self.idx + 1}/{len(self.route)}'
+    def _enter_PATROL_LOOK(self, confirm=False):
+        self.detail = (f'Patrol: looking for boxes at viewpoint {self.idx + 1}/{len(self.route)}'
+                       if not confirm else 'Patrol: placing a box seen while driving')
+        self.ph['confirm'] = confirm
         self._start_look(('box_far',), self.s.look_s)
 
     def _tick_PATROL_LOOK(self, now):
@@ -1172,6 +1189,14 @@ class RestockCore:
         self._vision()
         box = self._pick_far_box()
         if box is None:
+            if self.ph.get('confirm'):
+                # not there standing still (or now beyond max_far_range): drive on to
+                # the same viewpoint; it is seen again from there if it is real
+                self._event(f'the box seen while driving is not confirmed standing still: '
+                            f'on to viewpoint {self.idx + 1}')
+                self._spot_quiet_until = now + 4.0    # not the same sighting at once
+                self._goto('PATROL_GO')
+                return
             self.idx += 1
             self._goto('PATROL_GO')
             return
@@ -1351,7 +1376,8 @@ class RestockCore:
         self._far_others = []
         if box.yaw is None and (box.level > 0 or self._in_rack(box)):
             # in a rack (or against a wall): picked by the face toward the free floor
-            box.yaw = self._snap_yaw(open_direction(self.world.grid, box.x, box.y))
+            box.yaw = self._toward_viewer(
+                self._snap_yaw(open_direction(self.world.grid, box.x, box.y)), box)
             self.dock['map_yaw'] = self._rack_axis(box)
             if self.dock['map_yaw'] is None and box.level > 0:
                 # the racks stand square to the walls: a shelf box spotted at a rack's
@@ -1436,8 +1462,24 @@ class RestockCore:
         there is not near an axis (a box tracked off its rack gives nonsense)."""
         yaw = self._snap_yaw(open_direction(self.world.grid, box.x, box.y))
         if abs(wrap(yaw - round(yaw / (math.pi / 2)) * (math.pi / 2))) < 1e-6:
-            return wrap(yaw)
+            return self._toward_viewer(wrap(yaw), box)
         return None
+
+    def _toward_viewer(self, yaw, box, viewer=None):
+        """The face direction `yaw` (from the map) turned round when it points away from
+        where the robot sees the box from: a rack open on both sides has free floor on
+        both, and the map alone can pick the far side (Sendero then drives round the
+        rack to a face never seen). The face the camera sees is the one toward it. A
+        box seen from the side (within flip_margin_deg of square) keeps the map's."""
+        if yaw is None or not self.s.face_toward_viewer:
+            return yaw
+        viewer = viewer or self.p.slam_pose()
+        if viewer is None:
+            return yaw
+        to_v = math.atan2(viewer[1] - box.y, viewer[0] - box.x)
+        if abs(wrap(yaw - to_v)) > math.pi / 2 + math.radians(self.s.flip_margin_deg):
+            return wrap(yaw + math.pi)
+        return yaw
 
     def _in_rack(self, box, radius=0.20):
         """A box with a rack or a wall right behind it on the map (the LiDAR maps the
@@ -1570,10 +1612,32 @@ class RestockCore:
         self.detail = (f'{self.box.id}: measuring the box face '
                        + ('(Sendero stop)' if stage == 'far' else '(pre-pose, QR)'))
 
+    def _poses_ready(self, now, what):
+        """True when the camera, the SLAM pose and the odometry are all fresh. Else waits
+        (False) up to pose_wait_s, logging once how old each one is: on the Jetson a busy
+        moment can hold the pose callbacks back for a second; the look's frames stay
+        good meanwhile. After pose_wait_s: True, and the caller deals with what is
+        missing."""
+        ph = self.ph
+        if self.p.camera() is not None and self.p.slam_pose() is not None and \
+                self._odom() is not None:
+            ph.pop('pose_wait_until', None)
+            return True
+        if 'pose_wait_until' not in ph:
+            ph['pose_wait_until'] = now + self.s.pose_wait_s
+            ages = getattr(self.p, 'pose_ages', lambda: {})()
+            age = ', '.join(f'{k} {v:.1f} s old' if v is not None else f'{k} none'
+                            for k, v in ages.items())
+            self._event(f'{self.box.id if self.box else "-"}: {what}: waiting for a fresh '
+                        f'pose' + (f' ({age})' if age else ''))
+        return now >= ph['pose_wait_until']
+
     def _tick_BOX_LOOK(self, now):
         if now < self.ph['look_until']:
             return
         st, ph = self.s, self.ph
+        if not self._poses_ready(now, 'measuring the box'):
+            return
         m = self._measure(ph['stage'])
         if m.get('why') and not ph['extended']:
             # too few frames (a slow or flickering detector): look a bit longer
@@ -2211,6 +2275,13 @@ class RestockCore:
     def _dock_decide(self, stage):
         box, st = self.box, self.s
         odom = self._odom()
+        if odom is None:
+            # no pose at all right now (the measurement itself had one): look again
+            # rather than drive on nothing
+            self._event(f'{box.id}: no odometry or SLAM pose to place the face line: '
+                        'looking again')
+            self._goto('BOX_LOOK', stage=stage)
+            return
         a, e, psi = BD.line_coords(odom, self.dock['line'])
         a_pre, a_hand = self._a_goal(st.dock_pre_gap), self._a_goal(st.dock_handoff_gap)
         near_line = abs(e) <= st.dock_roll_m and abs(psi) <= math.radians(st.dock_roll_deg)

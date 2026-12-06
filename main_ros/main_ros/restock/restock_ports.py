@@ -782,6 +782,14 @@ class RestockPorts:
     def slam_pose(self):
         return self._fresh(self.slam)
 
+    def pose_ages(self):
+        """{'SLAM pose': s, 'odometry': s} since each last arrived (None: never)."""
+        now = self.clock()
+        slam_t = self.slam[1] if self.slam and self.slam[0] is not None else None
+        odom_t = getattr(self, 'odom_t', None) if self.odom is not None else None
+        return {'SLAM pose': None if slam_t is None else now - slam_t,
+                'odometry': None if odom_t is None else now - odom_t}
+
     def odom_pose(self):
         """Wheel odometry (x, y, yaw) in its own frame: smooth, for the docking moves."""
         if self.odom is None or self.clock() - getattr(self, 'odom_t', -1e9) > self.pose_max_age:

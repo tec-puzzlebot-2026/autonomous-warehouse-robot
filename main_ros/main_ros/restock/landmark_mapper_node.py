@@ -81,7 +81,10 @@ class LandmarkMapper(Node):
         if aruco_cfg and os.path.isfile(os.path.expanduser(aruco_cfg)):
             mount, base_h = load_mount(aruco_cfg)
         self.mount, self.base_h = mount, base_h
-        self.max_marker_range = float(p('max_marker_range', 2.5).value)
+        # 3 m (was 2.5): the stage-2 tour often passes a marker only from farther; the
+        # robust average over >= min_marker_sightings keeps a far sighting from pulling
+        # the zone off (an 8.6 cm marker is ~7 px a side at 3 m with fx 257).
+        self.max_marker_range = float(p('max_marker_range', 3.0).value)
         self.max_view_angle = float(p('max_view_angle_deg', 60.0).value)
         self.max_logo_range = float(p('max_logo_range', 3.0).value)
         self.max_pose_age = float(p('max_pose_age_s', 0.3).value)
@@ -186,6 +189,9 @@ class LandmarkMapper(Node):
     # ------------------------------------------------------------------ outputs
     def snapshot(self):
         return {'markers': self.markers.to_list(), 'logos': self.logos.to_list(),
+                # the docks found live (on the map as it was then): the mission folder
+                # keeps one when the search on the final map misses it
+                'docks': [d.to_dict() for d in self.docks.values()],
                 'pending': {'markers': {str(k): v.count for k, v in self.markers.items.items()},
                             'logos': {k: v.count for k, v in self.logos.items.items()}}}
 

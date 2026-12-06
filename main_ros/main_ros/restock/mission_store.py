@@ -214,7 +214,7 @@ def save_mission_folder(store, saved_base, landmarks, ekf_template, companies,
 
     Returns (folder, summary dict). The folder becomes <root>/latest.
     """
-    from main_ros.restock.docks import find_docks
+    from main_ros.restock.docks import Dock, find_docks
     from main_ros.restock.grid import OccupancyMap
     from main_ros.restock.zones import drop_zone, zones_from_markers
 
@@ -233,6 +233,17 @@ def save_mission_folder(store, saved_base, landmarks, ekf_template, companies,
     write_yaml(os.path.join(folder, LOGOS), {'logos': logos})
     grid = OccupancyMap.from_files(os.path.join(folder, MAP_YAML))
     docks = find_docks(grid, {lg['id']: (lg['x'], lg['y'], lg.get('yaw')) for lg in logos})
+    # A dock the landmark mapper found live but the search on the final (optimized) map
+    # misses: kept as it was found (it showed on the map in Foxglove during stage 2).
+    live = {}
+    for d in landmarks.get('docks', []) or []:
+        try:
+            live[d['company']] = Dock.from_dict(d)
+        except (KeyError, TypeError, ValueError):
+            continue
+    kept = [c for c in companies if c not in docks and c in live]
+    for c in kept:
+        docks[c] = live[c]
     write_yaml(os.path.join(folder, DOCKS), {'docks': [docks[c].to_dict() for c in companies
                                                        if c in docks]})
     zones = zones_from_markers(grid, all_markers, zone_cfg)
@@ -244,6 +255,7 @@ def save_mission_folder(store, saved_base, landmarks, ekf_template, companies,
     store.mark_latest(folder)
     summary = {'folder': folder, 'markers': [int(m['id']) for m in markers],
                'logos': [lg['id'] for lg in logos], 'docks': sorted(docks),
+               'docks_kept_live': kept,
                'missing_docks': [c for c in companies if c not in docks],
                'zones': [z.label for z in zones],
                'drop_zone': drop_zone(zones) is not None,
