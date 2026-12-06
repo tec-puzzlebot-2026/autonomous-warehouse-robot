@@ -51,6 +51,8 @@ modes:
       slam_tuning: ""
       sendero_args: "-p max_vel_x:=0.4 -p acc_lim_x:=0.75 -p max_vel_theta:=1.2 -p collision_check_time:=0.6"
       image_topic: /camera/image_raw        # Isaac renders clean images
+      qr_image_topic: /camera/image_raw     # the QR reader: the same clean image
+      qr_args: ""
       # The sim camera's mount (base_link on the floor) for the ArUco / box geometry.
       aruco_config: aruco_sim.yaml
       # EKF on sim time with the sim wheels (the real ones are in puzzlebot.yaml).
@@ -124,6 +126,12 @@ modes:
       # place make the wheels slip and the wheel odometry over-count the turn.
       sendero_args: "-p scan_beam_step:=3 -p local_costmap_publish_period_s:=1.0 -p global_costmap_publish_period_s:=5.0 -p max_vel_theta:=0.6 -p acc_lim_theta:=1.0"
       image_topic: /camera/image_rect       # color-corrected: what the models were trained on
+      # The QR reader reads the raw image instead: twice as sharp (the rectification
+      # interpolates), so the small codes decode (pyzbar: 15 of 15 frames on raw, 2 of
+      # 15 on rect); its corners are moved into image_rect's pixels with camera_info,
+      # and it subscribes to raw only while a box is being read.
+      qr_image_topic: /camera/image_raw
+      qr_args: "-p camera_info_topic:=/camera/camera_info -p subscribe_when_enabled:=true"
       aruco_config: aruco_localization.yaml # the measured camera mount
       ekf_args: ""
       # TensorRT FP16 engines built ON the Jetson from the .onnx files (same folder):
@@ -434,7 +442,7 @@ steps:
 
   - name: qr_reader
     stage: restocking
-    cmd: "ros2 run main_ros qr_reader --ros-args -p image_topic:={image_topic} -p use_sim_time:={use_sim_time}"
+    cmd: "ros2 run main_ros qr_reader --ros-args -p image_topic:={qr_image_topic} {qr_args} -p use_sim_time:={use_sim_time}"
     ready:
       - node: /qr_reader
     timeout_s: 60                # 20 s was too short on the Nano with vision loaded

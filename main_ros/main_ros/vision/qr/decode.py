@@ -30,27 +30,63 @@ def zbar_available():
     return pyzbar is not None
 
 
-def _zbar(images, scales):
-    """[(text, 4x2 corners in the ORIGINAL image's pixels)] with pyzbar, same as _zxing."""
+# pyzbar's ladder, cheapest first: (scale, image, preprocessing). Measured on the real
+# robot's 640x480 image_raw (codes about 55-60 px across, 2.2-2.5 px per module):
+# zbar reads the plain gray or Otsu image when the code is sharp, needs a local
+# (adaptive) threshold once the lighting across the code is uneven, and an enlarged
+# image for the smallest codes. 15 of 15 face-on frames read; plain gray at x1-x3, as
+# before, read 1 of 15. Image: 0 = gray, 1 = the brightest colour channel.
+ZBAR_LADDER = ((1, 0, 'gray'), (1, 0, 'otsu'), (1, 1, 'otsu'),
+               (2, 0, 'adapt25'), (2, 0, 'adapt41'), (3, 0, 'adapt41'), (3, 0, 'otsu'))
+
+
+def _binarize(img, how):
+    if how == 'gray':
+        return img
+    if how == 'otsu':
+        return cv2.threshold(img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
+    block = int(how[len('adapt'):])
+    return cv2.adaptiveThreshold(img, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                 cv2.THRESH_BINARY, block, 5)
+
+
+def _clockwise(pts):
+    """4 corners in zxing's order: clockwise on the screen from the top-left one.
+    pyzbar lists them counter-clockwise; qr_face (solvePnP IPPE_SQUARE) needs this
+    winding, or the square would be seen mirrored."""
+    pts = np.asarray(pts, np.float32).reshape(-1, 2)
+    c = pts.mean(axis=0)
+    pts = pts[np.argsort(np.arctan2(pts[:, 1] - c[1], pts[:, 0] - c[0]))]
+    return np.roll(pts, -int(np.argmin(pts.sum(axis=1))), axis=0)
+
+
+def _zbar(images, ladder=ZBAR_LADDER, max_scale=3):
+    """[(text, 4x2 corners in the ORIGINAL image's pixels)] with pyzbar, same as _zxing:
+    the ZBAR_LADDER steps in order until one reads. images: (gray, brightest channel)."""
     if pyzbar is None:
         return []
-    for scale in scales:
-        for img0 in images:
-            img = img0 if scale == 1.0 else cv2.resize(
-                img0, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-            try:
-                res = pyzbar.decode(img, symbols=[pyzbar.ZBarSymbol.QRCODE])
-            except Exception:           # noqa: BLE001 - a bad frame, not a crash
-                res = []
-            found = []
-            for r in res:
-                text = (r.data or b'').decode('utf-8', 'replace').strip()
-                if not text or len(r.polygon) != 4:
-                    continue
-                pts = [(p.x / scale, p.y / scale) for p in r.polygon]
-                found.append((text, np.asarray(pts, np.float32)))
-            if found:
-                return found
+    resized = {}
+    for scale, which, how in ladder:
+        if scale > max_scale or which >= len(images):
+            continue
+        key = (scale, which)
+        if key not in resized:
+            resized[key] = images[which] if scale == 1 else cv2.resize(
+                images[which], None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        try:
+            res = pyzbar.decode(_binarize(resized[key], how),
+                                symbols=[pyzbar.ZBarSymbol.QRCODE])
+        except Exception:               # noqa: BLE001 - a bad frame, not a crash
+            res = []
+        found = []
+        for r in res:
+            text = (r.data or b'').decode('utf-8', 'replace').strip()
+            if not text or len(r.polygon) != 4:
+                continue
+            pts = [(q.x / scale, q.y / scale) for q in r.polygon]
+            found.append((text, _clockwise(pts)))
+        if found:
+            return found
     return []
 
 
@@ -148,7 +184,8 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
     zx_scales = [1.0] + ([2.0, 3.0] if frame.shape[1] <= 800 else
                          [1.5] if frame.shape[1] <= 1400 else [])
     found = _zxing(images[::-1], zx_scales) or (
-        _zbar(images[::-1], zx_scales) if zxingcpp is None else [])
+        _zbar(images, max_scale=3 if frame.shape[1] <= 800 else 1)
+        if zxingcpp is None else [])
     if found:
         return _report(found, 1.0, companies, known)
     # Each detector, at the given scale, then contrast-equalized, then enlarged (a
@@ -219,3 +256,42 @@ def locate_qr(frame, detector):
         if pts.shape[0] == 4:
             out.append([[round(float(u), 1), round(float(v), 1)] for u, v in pts])
     return out
+
+
+def raw_to_rect(corners, k, d, r, p):
+    """Corners [[u, v] x 4] seen in the distorted image_raw -> the same points in
+    image_rect's pixels (camera_info: K, D of the raw image; R and P of the rectified
+    one, as vision.launch rectifies with its default alpha). The QR reader decodes the
+    sharper raw image, but every consumer pairs the corners with box outlines found on
+    image_rect and projects them with its intrinsics."""
+    if not corners:
+        return []
+    pts = np.asarray(corners, np.float64).reshape(-1, 1, 2)
+    k = np.asarray(k, np.float64).reshape(3, 3)
+    d = np.asarray(d, np.float64).ravel()
+    r = np.asarray(r, np.float64).reshape(3, 3)
+    if not np.any(r):
+        r = np.eye(3)
+    p = np.asarray(p, np.float64).reshape(3, 4)[:, :3]
+    if d.size <= 5:
+        # OpenCV's undistortPoints stops after 5 fixed-point steps: half a pixel off
+        # near the edge of this wide lens. The same steps, 40 of them.
+        d5 = np.zeros(5)
+        d5[:d.size] = d
+        k1, k2, p1, p2, k3 = d5
+        xy0 = (pts.reshape(-1, 2) - k[:2, 2]) / np.diag(k)[:2]
+        x, y = xy0[:, 0].copy(), xy0[:, 1].copy()
+        for _ in range(40):
+            r2 = x*x + y*y
+            radial = 1 + k1*r2 + k2*r2*r2 + k3*r2*r2*r2
+            dx = 2*p1*x*y + p2*(r2 + 2*x*x)
+            dy = p1*(r2 + 2*y*y) + 2*p2*x*y
+            x = (xy0[:, 0] - dx) / radial
+            y = (xy0[:, 1] - dy) / radial
+        rays = r @ np.vstack([x, y, np.ones_like(x)])
+        uvw = p @ rays
+        out = (uvw[:2] / uvw[2]).T
+    else:
+        out = cv2.undistortPoints(pts, k, d, R=r, P=p)
+    out = out.reshape(-1, 2)
+    return [[round(float(u), 1), round(float(v), 1)] for u, v in out]
