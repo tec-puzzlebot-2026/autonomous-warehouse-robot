@@ -236,6 +236,43 @@ def find_docks(grid, logos, **kw):
     return out
 
 
+def mouth_of(dock):
+    """A dock's mouth (x, y) and the direction into it, from its entrance and inside
+    poses (the same midpoint the restocking uses)."""
+    th = dock.entrance[2]
+    return (0.5 * (dock.entrance[0] + dock.inside[0]),
+            0.5 * (dock.entrance[1] + dock.inside[1])), th
+
+
+def logo_offset(cam_xy, bearing, dock):
+    """Where a logo seen along `bearing` (map frame, from the camera at `cam_xy`) sits on
+    the dock's wall, measured from the middle of the opening: + = to the LEFT looking
+    into the trailer, - = to the right. None when the ray does not reach the wall line
+    in front of the camera (it looks away from it, or along it).
+
+    A dock's own logo hangs just to the left of its opening; a logo to the right of the
+    opening's middle belongs to the next opening to the right (its own logo is on its
+    left, i.e. beside this one)."""
+    mouth, th = mouth_of(dock)
+    lx, ly = -math.sin(th), math.cos(th)              # along the wall, to the left
+    dx, dy = math.cos(bearing), math.sin(bearing)
+    det = -dx * ly + dy * lx                           # [d, -l] (t, s) = mouth - cam
+    if abs(det) < 1e-6:
+        return None
+    rx, ry = mouth[0] - cam_xy[0], mouth[1] - cam_xy[1]
+    t = (-rx * ly + ry * lx) / det
+    s = (dx * ry - dy * rx) / det
+    if t <= 0.05:
+        return None
+    return s
+
+
+def own_logo(offset, width, max_beyond=0.6):
+    """True if a logo at `offset` (logo_offset) is the dock's own one: left of the
+    opening's middle, at most max_beyond past the opening's left edge."""
+    return offset is not None and 0.0 < offset <= 0.5 * width + max_beyond
+
+
 def free_area_near(grid, traversable, points, radius_needed=0.45, search=3.0):
     """A spot near `points` (the docks) with the most open floor around it: the
     center of the largest clear circle within `search` m of their centroid. Used to

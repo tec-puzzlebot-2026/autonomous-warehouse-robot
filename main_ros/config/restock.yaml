@@ -178,6 +178,12 @@ restock:
   qr_pair_dt: 0.3            # s, a QR and the box outline must come from about the same frame
   logo_min_conf: 0.4         # sim (Isaac's logos score low); real: restock_overrides 0.80
   require_logo: false        # true: never enter a dock whose logo was not seen
+  # A dock's own logo hangs just LEFT of its opening; the one right of it is the next
+  # opening's. Each logo seen at an opening is placed on the wall (camera + Planisferio
+  # pose) and only the left one names it; it also corrects a dock stage 2 put at the
+  # wrong opening. false: every logo in view counts (as before).
+  logo_side_check: true
+  logo_side_max_m: 0.6       # own logo at most this far past the opening's left edge
   # Where boxes go: docks = the company's dock (the drop zone when it has none or the QR
   # cannot be read); drop_zone = every box to the drop zone (zones, below).
   deliver_to: docks

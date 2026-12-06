@@ -64,7 +64,8 @@ from main_ros.restock import box_dock as BD
 from main_ros.restock import geometry as G
 from main_ros.restock import mission_store as ms
 from main_ros.restock.docks import (Dock, find_docks, find_openings, free_area_near,
-                                    mouth_center, recess_depth, wall_normal)
+                                    logo_offset, mouth_center, own_logo, recess_depth,
+                                    wall_normal)
 from main_ros.restock.zones import (DROP_ZONE, open_direction, Zone, ZoneConfig, drop_zone,
                                     zones_from_markers)
 from main_ros.restock.geometry import wrap
@@ -251,6 +252,12 @@ class RestockSettings:
     qr_pair_dt: float = 0.3            # s, QR and box outline must come from ~ the same frame
     logo_min_conf: float = 0.6
     require_logo: bool = False         # True: enter a dock only after its logo was seen
+    # A dock's own logo hangs just LEFT of its opening (facing it); the logo seen to the
+    # right of the opening is the next opening's. With the camera and the Planisferio
+    # pose, each logo seen at an opening is placed on the wall and only the one on the
+    # left names it (and corrects a dock that stage 2 put at the wrong opening).
+    logo_side_check: bool = True
+    logo_side_max_m: float = 0.6       # own logo: at most this far past the opening's left edge
     # Where boxes go: 'docks' = the company's dock (the drop zone only when there is
     # none, or the QR cannot be read); 'drop_zone' = every box to the drop zone.
     deliver_to: str = 'docks'
@@ -553,12 +560,17 @@ class RestockCore:
             self._watch_drop_zone(now)
             self._show_zones(now)
 
-    def _show_zones(self, now):
-        """Publish the zones again every few seconds, so Foxglove shows them whenever it
-        subscribes (a latched message alone is not always replayed by the bridge)."""
-        if self.world is None or now < getattr(self, '_zones_next', 0.0):
+    def _show_zones(self, now, force=False):
+        """Publish the zones (and the docks, one colour per company) again every few
+        seconds, so Foxglove shows them whenever it subscribes (a latched message alone
+        is not always replayed by the bridge)."""
+        if self.world is None or (not force and now < getattr(self, '_zones_next', 0.0)):
             return
-        self._zones_next = now + 3.0
+        if not force:
+            self._zones_next = now + 3.0
+        docks = getattr(self.p, 'show_docks', None)
+        if docks:
+            docks(list(self.world.docks.values()), list(self.world.openings))
         show = getattr(self.p, 'show_zones', None)
         if show:
             show(self.world.zones)
@@ -2787,27 +2799,27 @@ class RestockCore:
             return
         box, ph = self.box, self.ph
         o = ph['opening']
-        # A company whose dock is already known at another opening is a neighbour's logo
-        # (the logos hang beside the openings, so the next opening's is often in view):
-        # it never names this one.
-        elsewhere = {c for c, d in self.world.docks.items()
-                     if math.hypot(d.entrance[0] - o.entrance[0],
-                                   d.entrance[1] - o.entrance[1]) > 0.30}
-        counts, ignored = {}, set()
-        for _, d in self._messages('logos'):
-            for det in d.get('detections', []):
-                if float(det.get('conf', 0.0)) >= self.s.logo_min_conf:
-                    c = str(det.get('company'))
-                    if c in elsewhere:
-                        ignored.add(c)
-                        continue
-                    counts[c] = counts.get(c, 0) + 1
+        counts, right, placed = self._logo_reads(o)
+        ignored = set()
+        if not placed:
+            # No camera / pose to place the logos: a company whose dock is already known
+            # at another opening is a neighbour's logo (the logos hang beside the
+            # openings, so the next opening's is often in view): it never names this one.
+            elsewhere = {c for c, d in self.world.docks.items()
+                         if math.hypot(d.entrance[0] - o.entrance[0],
+                                       d.entrance[1] - o.entrance[1]) > 0.30}
+            ignored = {c for c in counts if c in elsewhere}
+            counts = {c: n for c, n in counts.items() if c not in elsewhere}
         self._vision()
         tried = ph['tried'] + [o.entrance]
         if ignored and not ph.get('ignored_logged'):
             ph['ignored_logged'] = True
             self._event(f'{box.id}: at this opening the camera also sees '
                         f'{", ".join(sorted(ignored))} - another opening\'s dock: ignored')
+        if right and not ph.get('right_logged'):
+            ph['right_logged'] = True
+            self._event(f'{box.id}: right of this opening the camera sees '
+                        f'{", ".join(sorted(right))}: the next opening\'s logo, not this one\'s')
         if not counts:
             # not in view (Sendero's heading, the logo's place beside the opening): look
             # a little to the left, then to the right, before the next opening
@@ -2826,10 +2838,7 @@ class RestockCore:
             self._goto('OPENING_GO', tried=tried)
             return
         company = max(counts, key=counts.get)
-        o.company = company                           # this opening is now a known dock
-        self.world.docks[company] = o
-        self.world.openings = [q for q in self.world.openings if q is not o]
-        self._save_docks()
+        self._name_dock(o, company)
         self._event(f'{box.id}: the opening at ({o.entrance[0]:.2f}, {o.entrance[1]:.2f}) is '
                     f'the {company} dock')
         if company == box.company:
@@ -2859,32 +2868,99 @@ class RestockCore:
             return
         self._vision()
         box, ph = self.box, self.ph
-        seen = set()
-        for _, d in self._messages('logos'):
-            for det in d.get('detections', []):
-                if float(det.get('conf', 0.0)) >= self.s.logo_min_conf:
-                    seen.add(str(det.get('company')))
+        d = self.world.docks.get(ph['dock'])
+        own, right, placed = self._logo_reads(d) if d is not None else ({}, {}, False)
         expected = box.company
-        if expected in seen or (not seen and not self.s.require_logo):
-            if not seen:
-                self._event(f'{box.id}: no logo seen at the {ph["dock"]} dock; entering anyway')
+        if expected in own or (not own and not right and not self.s.require_logo) or \
+                (placed and not own and right and expected not in right
+                 and not self.s.require_logo):
+            if not own:
+                self._event(f'{box.id}: no logo seen left of the {ph["dock"]} opening'
+                            + (f' (right of it: {", ".join(sorted(right))}, the next '
+                               'opening\'s)' if right else '') + '; entering anyway')
             self._goto('DOCK_ALIGN', dock=ph['dock'])
             return
         tried = ph['tried'] + [ph['dock']]
-        reads = sorted(seen) or 'nothing'
+        reads = sorted(own) or 'nothing'
         self._event(f'{box.id}: the logo at the {ph["dock"]} dock reads {reads}'
-                    f', expected {expected}')
-        here = self.p.slam_pose()
-        left = [d for c, d in self.world.docks.items() if c not in tried]
+                    + (f' (right of it: {", ".join(sorted(right))})' if right else '')
+                    + f', expected {expected}')
+        if placed and own and d is not None:
+            # its own logo names it: stage 2 put this company's dock at the wrong opening
+            self._name_dock(d, max(own, key=own.get))
+            tried = ph['tried'] + [ph['dock'], d.company]
+        here = self.p.slam_pose() or (d.entrance if d is not None else (0.0, 0.0, 0.0))
+        left = [q for c, q in self.world.docks.items() if c not in tried and c == expected]
+        if not left and expected not in self.world.docks and self.world.openings:
+            self._goto('OPENING_GO', tried=[])
+            return
+        left = left or [q for c, q in self.world.docks.items() if c not in tried]
         if not left:
             self._goto('FLOOR_GO', why=f'no dock shows the {expected} logo')
             return
-        nxt = min(left, key=lambda d: math.hypot(d.entrance[0] - here[0], d.entrance[1] - here[1]))
+        nxt = min(left, key=lambda q: math.hypot(q.entrance[0] - here[0],
+                                                 q.entrance[1] - here[1]))
         dock = nxt
         self._nav(dock.entrance, self.s.profile_carrying,
                   lambda: self._at_dock(dock.company, tried),
                   lambda r: self._goto('FLOOR_GO', why=f'other dock unreachable ({r})'),
                   'to the next dock')
+
+    def _logo_reads(self, dock):
+        """The logos of the current look, by where they hang: (own, right, placed).
+        own / right: {company: frames} left of the opening's middle (its own logo) / right
+        of it (the next opening's); placed: False when there is no camera or pose to
+        tell (or logo_side_check is off): then every logo counts as `own`."""
+        cam, pose = self.p.camera(), self.p.slam_pose()
+        can = bool(self.s.logo_side_check and cam is not None and pose is not None
+                   and dock is not None)
+        placed = False
+        own, right = {}, {}
+        cam_xy = G.transform_point(pose, (cam.T[0, 3], cam.T[1, 3])) if can else None
+        for _, msg in self._messages('logos'):
+            for det in msg.get('detections', []):
+                if float(det.get('conf', 0.0)) < self.s.logo_min_conf:
+                    continue
+                c = str(det.get('company'))
+                side = 'own'
+                if can and det.get('center'):
+                    u, v = (float(x) for x in det['center'][:2])
+                    off = logo_offset(cam_xy, wrap(pose[2] + cam.bearing(u, v)), dock)
+                    if off is not None:
+                        placed = True
+                        if not own_logo(off, dock.width, self.s.logo_side_max_m):
+                            side = 'right' if off <= 0 else 'far'
+                if side == 'own':
+                    own[c] = own.get(c, 0) + 1
+                elif side == 'right':
+                    right[c] = right.get(c, 0) + 1
+        return own, right, placed
+
+    def _name_dock(self, dock, company):
+        """`dock` is `company`'s (its own logo says so). A dock that had that company
+        before, or this dock's old company, is corrected: the other opening goes back
+        to the unnamed openings."""
+        w = self.world
+        old = dock.company if w.docks.get(dock.company) is dock else None
+        if old == company:
+            return
+        if old:
+            del w.docks[old]
+        other = w.docks.pop(company, None)
+        if other is not None and other is not dock:
+            other.company = ''
+            w.openings.append(other)
+            self._event(f'the opening at ({other.entrance[0]:.2f}, {other.entrance[1]:.2f}) '
+                        f'was taken for the {company} dock: its logo is elsewhere, '
+                        'so its company is not known now')
+        if old:
+            self._event(f'the {old} dock at ({dock.entrance[0]:.2f}, {dock.entrance[1]:.2f}) '
+                        f'shows the {company} logo on its left: it is the {company} dock')
+        dock.company = company
+        w.docks[company] = dock
+        w.openings = [q for q in w.openings if q is not dock]
+        self._save_docks()
+        self._show_zones(0.0, force=True)
 
     def _enter_DOCK_ALIGN(self, dock=None, tries=0):
         """Square up in front of the trailer: turn - drive - turn by odometry to the

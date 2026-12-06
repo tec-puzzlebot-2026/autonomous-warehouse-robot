@@ -755,11 +755,25 @@ class RestockPorts:
         self.route_pub.publish(arr)
 
     def show_zones(self, zones):
-        """Publish the mission's ArUco zones (drop zone green) on /restock/zones."""
+        """Publish the mission's ArUco zones (drop zone green) on /restock/zones, with
+        the docks last given to show_docks."""
+        self._zones_shown = list(zones)
+        self._publish_map_markers()
+
+    def show_docks(self, docks, openings=()):
+        """The docks (a square of its company's colour) and the openings not named yet
+        (grey), on /restock/zones with the zones."""
+        self._docks_shown = (list(docks), list(openings))
+        self._publish_map_markers()
+
+    def _publish_map_markers(self):
         if self.zone_pub is None:
             return
         from main_ros.restock.zone_viz import zone_markers
-        self.zone_pub.publish(zone_markers(zones, self.node.get_clock().now().to_msg()))
+        docks, openings = getattr(self, '_docks_shown', ((), ()))
+        self.zone_pub.publish(zone_markers(getattr(self, '_zones_shown', []),
+                                           self.node.get_clock().now().to_msg(),
+                                           docks=docks, openings=openings))
 
     def _fresh(self, value):
         pose, t = value

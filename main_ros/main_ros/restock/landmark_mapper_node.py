@@ -21,7 +21,9 @@ Publishes   ~/landmarks (std_msgs/String, JSON, 1 Hz):
                "logos":   [{"id": company, "x", "y", "yaw", "sightings", "spread_m"}]}
             ~/zones (visualization_msgs/MarkerArray, latched): a size_m square in
               front of every marker, labeled by its ID (ID 21: the DROP ZONE;
-              restock/zones.py, settings in restock.yaml, section zones)
+              restock/zones.py, settings in restock.yaml, section zones), and each
+              company's dock found so far (the opening right of its logo, the same
+              search the mission folder uses), a square of the company's colour
 Services    ~/reset (std_srvs/Trigger): forget everything (a new map was started)
 
 The Program Manager reads ~/landmarks when it saves the mission folder.
@@ -46,6 +48,7 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 from visualization_msgs.msg import MarkerArray
 
+from main_ros.restock.docks import find_docks
 from main_ros.restock.geometry import Camera, transform_point, wrap
 from main_ros.restock.grid import OccupancyMap
 from main_ros.restock.landmarks import LandmarkSet, marker_yaw_from_optical
@@ -110,6 +113,8 @@ class LandmarkMapper(Node):
                 self.zone_cfg = ZoneConfig.from_dict((yaml.safe_load(f) or {}).get('zones'))
         self.zone_pub = self.create_publisher(MarkerArray, '~/zones', latched)
         self.zones = []
+        self.docks = {}                 # company -> Dock found so far
+        self.dock_notes = {}            # company -> last thing logged about its dock
         self.zone_key = None            # (markers rounded, time) of the last zone update
         self.zone_t = 0.0
         self.create_service(Trigger, '~/reset', self.on_reset)
@@ -187,21 +192,54 @@ class LandmarkMapper(Node):
     def publish(self):
         snap = self.snapshot()
         self.pub.publish(String(data=json.dumps(snap)))
-        self.update_zones(snap['markers'])
+        self.update_zones(snap['markers'], snap['logos'])
 
-    def update_zones(self, markers):
-        """Zones of the markers found so far: recomputed when a marker moves or every 10 s
-        (the map grows), published only when they change."""
+    def update_docks(self, logos):
+        """Each company's dock from its logo, as the mission folder will find it; logged
+        when it is found, moves or is not found (a logo with no opening to its right).
+        -> True if the docks changed."""
+        try:
+            docks = find_docks(self.grid, {lg['id']: (lg['x'], lg['y'], lg.get('yaw'))
+                                           for lg in logos})
+        except Exception as exc:                # noqa: BLE001 - never stop the mapper
+            self.get_logger().warn(f'dock search failed: {exc}', throttle_duration_sec=30.0)
+            return False
+        for lg in logos:
+            c, d = lg['id'], docks.get(lg['id'])
+            if d is None:
+                note = (f'logo {c} at ({lg["x"]:.2f}, {lg["y"]:.2f}), {lg.get("sightings", 0)} '
+                        'sightings: no trailer opening found to its right on the map yet')
+            else:
+                note = (f'dock {c}: opening at ({d.entrance[0]:.2f}, {d.entrance[1]:.2f}), '
+                        f'{100 * d.width:.0f} cm wide, right of its logo at '
+                        f'({lg["x"]:.2f}, {lg["y"]:.2f})')
+            if self.dock_notes.get(c, '').split(':')[0] != note.split(':')[0] or (
+                    d is not None and self.docks.get(c) is not None and math.hypot(
+                        d.entrance[0] - self.docks[c].entrance[0],
+                        d.entrance[1] - self.docks[c].entrance[1]) > 0.10):
+                self.get_logger().info(note)
+            self.dock_notes[c] = note
+        changed = ({c: d.to_dict() for c, d in docks.items()} !=
+                   {c: d.to_dict() for c, d in self.docks.items()})
+        self.docks = docks
+        return changed
+
+    def update_zones(self, markers, logos=()):
+        """Zones of the markers found so far, and the docks of the logos: recomputed when
+        a marker or logo moves or every 10 s (the map grows), published only when they
+        change."""
         if self.grid is None:
             return
-        key = tuple(sorted((int(m['id']), round(m['x'], 2), round(m['y'], 2)) for m in markers))
+        key = tuple(sorted((str(m['id']), round(m['x'], 2), round(m['y'], 2))
+                           for m in list(markers) + list(logos)))
         now = time.monotonic()
-        if key == self.zone_key and now - self.zone_t < 10.0:
-            return
+        if (key == self.zone_key and now - self.zone_t < 10.0) or now - self.zone_t < 3.0:
+            return                      # at most every 3 s: the dock search costs CPU
         self.zone_key, self.zone_t = key, now
+        docks_changed = self.update_docks(logos) if logos else False
         zones = zones_from_markers(self.grid, markers, self.zone_cfg)
         new = [z.to_dict() for z in zones]
-        if new == [z.to_dict() for z in self.zones] and self.zones:
+        if new == [z.to_dict() for z in self.zones] and self.zones and not docks_changed:
             return
         for z in zones:
             if z.label not in [o.label for o in self.zones]:
@@ -209,12 +247,14 @@ class LandmarkMapper(Node):
                                        f'({z.center[0]:.2f}, {z.center[1]:.2f}), '
                                        f'{100 * z.inside:.0f} % inside the map')
         self.zones = zones
-        self.zone_pub.publish(zone_markers(zones, self.get_clock().now().to_msg()))
+        self.zone_pub.publish(zone_markers(zones, self.get_clock().now().to_msg(),
+                                           docks=list(self.docks.values())))
 
     def on_reset(self, request, response):
         self.markers.items.clear()
         self.logos.items.clear()
         self.zones, self.zone_key = [], None
+        self.docks, self.dock_notes = {}, {}
         self.zone_pub.publish(zone_markers([], self.get_clock().now().to_msg()))
         response.success, response.message = True, 'landmarks cleared'
         self.get_logger().info(response.message)
