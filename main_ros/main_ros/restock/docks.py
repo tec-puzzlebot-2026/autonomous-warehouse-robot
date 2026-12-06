@@ -139,6 +139,42 @@ def recess_depth(grid, wall_point, into, max_depth=1.5):
     return depth if seen_free else 0.0
 
 
+def mouth_center(grid, mouth, into, half_search=0.35, depths=(0.05, 0.10, 0.15, 0.20),
+                 min_width=0.25, max_width=0.70):
+    """The middle of a trailer opening on the map, near `mouth` (a point on the mouth
+    line; `into` the direction into the trailer). Across the opening, a few cm inside,
+    the open run of cells around `mouth` is bounded by the two side walls: its middle,
+    as a sideways shift from `mouth` (+ = to the left looking in), and its width; None
+    when the walls are not both on the map there or the run is not opening-sized."""
+    occ = grid.occupied()
+    step = grid.res / 2
+    lx, ly = -math.sin(into), math.cos(into)          # left, looking into the trailer
+    shifts, widths = [], []
+    for d in depths:
+        cx, cy = mouth[0] + d * math.cos(into), mouth[1] + d * math.sin(into)
+
+        def wall(sign):
+            t = 0.0
+            while t <= half_search:
+                r, c = grid.world_to_cell(cx + sign * t * lx, cy + sign * t * ly)
+                if not grid.inside(r, c):
+                    return None
+                if occ[r, c]:
+                    return t - step / 2
+                t += step
+            return None
+        left, right = wall(1), wall(-1)
+        if left is None or right is None or left <= 0 or right <= 0:
+            continue
+        width = left + right
+        if min_width <= width <= max_width:
+            shifts.append(0.5 * (left - right))
+            widths.append(width)
+    if not shifts:
+        return None
+    return float(np.median(shifts)), float(np.median(widths))
+
+
 def find_dock(grid, company, logo_xy, min_depth=0.25, min_width=0.18, search=1.5,
               inside_fraction=0.6, entrance_standoff=0.35, max_inside=0.6, normal_hint=None):
     """The dock to the right of a logo, or None if no opening is found.

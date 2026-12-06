@@ -211,7 +211,11 @@ restock:
     emezon: [4.21, 2.05, 0]
     walnut: [4.21, 1.52, 0]
   fixed_dock_offset_m: 0.32  # logo center -> opening center (the map's emezon opening)
-  fixed_dock_width_m: 0.40
+  fixed_dock_width_m: 0.40   # until the map gives the opening's own width
+  dock_center_from_map: true # aim at the middle between the opening's walls on the map
+  dock_center_max_shift_m: 0.12  # ...when within this of the logo offset (else: offset)
+  dock_in_line: true         # DOCK_IN follows the trailer's center line (odometry, anchored
+                             # on Planisferio once the robot stands still after squaring)
   fixed_dock_depth_m: 0.50   # when the map does not show how deep the trailer is
   # squaring up in front of the trailer: odometry = turn - drive - turn to the entrance
   # pose (break-away turns); sendero = its Align action (slow turns stall the sim base)
@@ -298,7 +302,8 @@ ports:
     drive_min_speed: 0.03           # m/s, straight drives never slower (the base stalls)
     turn_min_step: 0.15
     turn_min_max: 1.2
-    center_gain: 1.5                # inside a trailer: keep centered between the side walls
+    center_gain: 6.0                # into a trailer: rad of heading per m off its middle
+                                    # (side walls on the LiDAR, else its center line; 15 deg max)
   topics:                           # defaults in restock_ports.py; cmd_vel and scan come
     slam_pose: /slam/pose           # from program_manager.yaml (cmd_vel_in, scan_raw)
     ekf_pose: /ekf/pose

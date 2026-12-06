@@ -132,7 +132,7 @@ class SimPorts:
             self.pose = list(G.pose_facing(target[:2], target[2], standoff))
         return Handle(self, 0.5, on_done=arrive)
 
-    def drive_straight(self, distance, centered=False):
+    def drive_straight(self, distance, centered=False, line=None):
         self.calls.append(('drive', round(distance, 3)))
 
         def moved():

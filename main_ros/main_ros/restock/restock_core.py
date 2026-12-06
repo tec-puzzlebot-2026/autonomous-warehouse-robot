@@ -64,7 +64,7 @@ from main_ros.restock import box_dock as BD
 from main_ros.restock import geometry as G
 from main_ros.restock import mission_store as ms
 from main_ros.restock.docks import (Dock, find_docks, find_openings, free_area_near,
-                                    recess_depth, wall_normal)
+                                    mouth_center, recess_depth, wall_normal)
 from main_ros.restock.zones import (DROP_ZONE, open_direction, Zone, ZoneConfig, drop_zone,
                                     zones_from_markers)
 from main_ros.restock.geometry import wrap
@@ -236,6 +236,11 @@ class RestockSettings:
     # map's wall). It replaces what stage 2 saved, and the logo is not checked on site.
     fixed_logos: dict = field(default_factory=dict)
     fixed_dock_offset_m: float = 0.32  # logo center -> opening center, along the wall
+    dock_center_from_map: bool = True  # re-center the opening between its walls on the map
+    dock_center_max_shift_m: float = 0.12  # a larger shift is not believed (another gap)
+    # DOCK_IN follows the dock's center line (odometry, anchored on Planisferio once
+    # the robot stands still after squaring up)
+    dock_in_line: bool = True
     fixed_dock_width_m: float = 0.40
     fixed_dock_depth_m: float = 0.50   # used when the map does not show the trailer's depth
     # The far box detector runs the whole restocking (not only at the viewpoints).
@@ -807,6 +812,17 @@ class RestockCore:
         right = (math.cos(facing - math.pi / 2), math.sin(facing - math.pi / 2))
         off = self.s.fixed_dock_offset_m
         mouth = (lx + off * right[0], ly + off * right[1])
+        width = self.s.fixed_dock_width_m
+        # the opening's real middle on the map, between its two side walls: the robot
+        # aims there, not at the hand-set offset from the logo
+        found = mouth_center(grid, mouth, facing) if self.s.dock_center_from_map else None
+        if found is not None and abs(found[0]) <= self.s.dock_center_max_shift_m:
+            shift, width = found
+            mouth = (mouth[0] - shift * right[0], mouth[1] - shift * right[1])
+            if abs(shift) >= 0.01:
+                self._event(f'fixed_logos: {company}: opening middle on the map '
+                            f'{100 * shift:+.1f} cm {"left" if shift > 0 else "right"} of '
+                            f'the logo offset, {100 * width:.0f} cm wide')
         depth = recess_depth(grid, mouth, facing)
         if depth < 0.25:                         # the trailer not on the map: assume it
             depth = self.s.fixed_dock_depth_m
@@ -814,7 +830,7 @@ class RestockCore:
         entrance = (mouth[0] - stand * cf, mouth[1] - stand * sf, facing)
         go_in = min(0.6 * depth, 0.6)
         inside = (mouth[0] + go_in * cf, mouth[1] + go_in * sf, facing)
-        return Dock(company, entrance, inside, self.s.fixed_dock_width_m, depth, (lx, ly))
+        return Dock(company, entrance, inside, width, depth, (lx, ly))
 
     def _enter_DEBUG_CARRY(self):
         """deliver_only: a box of debug_carry 'on the forks' (none really), the lift up
@@ -2968,7 +2984,9 @@ class RestockCore:
         dist = self._dock_in_distance(dock)
         self.ph['dock'] = dock
         self.detail = f'{self.box.id}: driving {100 * dist:.0f} cm into the {dock} trailer'
-        self._await(self.p.drive_straight(dist, centered=True), self.s.drive_timeout_s,
+        line = self.world.docks[dock].entrance if self.s.dock_in_line else None
+        self._await(self.p.drive_straight(dist, centered=True, line=line),
+                    self.s.drive_timeout_s,
                     lambda: self._goto('SET_DOWN', where='dock', dock=dock, dist=dist,
                                        tries=tries),
                     lambda r: self._hold_error(f'{self.box.id}: {r}', 'DELIVER_GO', dock=dock),

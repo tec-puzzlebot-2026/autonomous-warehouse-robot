@@ -178,12 +178,19 @@ class _ActionHandle:
 class _MotionJob:
     """A straight drive or an in-place turn by odometry (driven by the 20 Hz timer)."""
 
-    def __init__(self, kind, amount, start, speed, centered=False):
+    def __init__(self, kind, amount, start, speed, centered=False, line=None):
         self.kind, self.amount, self.start = kind, float(amount), start
         self.speed, self.centered = speed, centered
         self._final = None
         self.turned = 0.0
         self.last_yaw = start[2]
+        # line: (x, y, heading) on the map to drive along (a trailer's center line). The
+        # job first waits for the base to stand still and a Planisferio pose taken after
+        # that, then carries the line into the odometry frame once (`odom_line`) and
+        # follows it there: no heading the last turn's overshoot left behind, no lag.
+        self.line, self.odom_line = line, None
+        self.still_since, self.prev, self.wait_from = None, None, None
+        self.aligned = line is None       # turned onto the correcting heading first
 
     def done(self):
         return self._final is not None
@@ -229,7 +236,8 @@ class RestockPorts:
         self.break_away = BreakAway(float(mc.get('turn_min_speed', 0.5)),
                                     float(mc.get('turn_min_max', 1.2)),
                                     float(mc.get('turn_min_step', 0.15)), log=log)
-        self.center_gain = float(mc.get('center_gain', 1.5))
+        # rad of heading per m off the trailer's middle / center line (LINE_MAX_DEG at most)
+        self.center_gain = float(mc.get('center_gain', 6.0))
         self.pose_max_age = float(pc.get('pose_max_age_s', 1.0))
         self.laser_mount = tuple(float(v) for v in pc.get('laser_mount', [0.0, 0.0, 0.0]))
         # The real mount comes from TF (base_link -> the scan's frame, the URDF's
@@ -460,13 +468,17 @@ class RestockPorts:
         return self.break_away.command(v, w, None if self.odom is None else self.odom[2],
                                        self.clock())
 
-    def drive_straight(self, distance, centered=False):
-        return self._start_job('drive', distance, centered)
+    def drive_straight(self, distance, centered=False, line=None):
+        """Drive `distance` m by odometry. centered: steer to the middle between the side
+        walls the LiDAR sees ahead (a trailer). line: (x, y, heading) on the map to follow
+        instead of holding the start heading (forward drives only)."""
+        return self._start_job('drive', distance, centered,
+                               line if (line is not None and distance > 0) else None)
 
     def rotate(self, angle):
         return self._start_job('turn', angle, False)
 
-    def _start_job(self, kind, amount, centered):
+    def _start_job(self, kind, amount, centered, line=None):
         if self.odom is None:
             return _Done(False, 'no wheel odometry')
         if self.job is not None:
@@ -474,8 +486,62 @@ class RestockPorts:
         if abs(amount) < 1e-3:
             return _Done(True)
         speed = self.drive_speed if kind == 'drive' else self.turn_speed
-        self.job = _MotionJob(kind, amount, self.odom, speed, centered)
+        self.job = _MotionJob(kind, amount, self.odom, speed, centered, line)
         return self.job
+
+    # line following (drive_straight(line=...)): settle, anchor, follow
+    LINE_STILL_S = 0.5          # s the base must stand still before the anchor
+    LINE_WAIT_MAX_S = 3.0       # s at most; then it drives holding its heading
+    LINE_MAX_DEG = 15.0         # largest heading correction toward the line
+    LINE_TURN_DEG = 3.0         # more off the correcting heading at the anchor: turn first
+
+    def _line_target(self, job, x, y):
+        """The heading to drive (odometry frame): the line's, turned toward it by
+        center_gain per m off it (LINE_MAX_DEG at most); None without a line."""
+        if job.odom_line is None:
+            return None
+        lx, ly, lth = job.odom_line
+        off = -(x - lx) * math.sin(lth) + (y - ly) * math.cos(lth)
+        lim = math.radians(self.LINE_MAX_DEG)
+        return G.wrap(lth - max(-lim, min(lim, self.center_gain * off)))
+
+    def _line_ready(self, job):
+        """While the job waits to anchor its line: True once anchored (or given up)."""
+        now = self.clock()
+        if job.wait_from is None:
+            job.wait_from = now
+        x, y, th = self.odom
+        if job.prev is not None:
+            px, py, pth = job.prev
+            moving = math.hypot(x - px, y - py) > 0.001 or abs(G.wrap(th - pth)) > 0.004
+            job.still_since = None if moving else (job.still_since or now)
+        job.prev = (x, y, th)
+        pose, t = self.slam
+        if (job.still_since is not None and now - job.still_since >= self.LINE_STILL_S
+                and pose is not None and t >= job.still_since):
+            job.odom_line = self._map_to_odom(job.line, pose, self.odom)
+            job.start = (x, y, job.odom_line[2])
+            lx, ly, lth = job.line
+            off = -(pose[0] - lx) * math.sin(lth) + (pose[1] - ly) * math.cos(lth)
+            self.log(f'into the trailer along its center line: {100 * off:+.1f} cm, '
+                     f'{math.degrees(G.wrap(pose[2] - lth)):+.1f} deg off it')
+            return True
+        if now - job.wait_from > self.LINE_WAIT_MAX_S:
+            self.log('into the trailer: no settled Planisferio pose, holding the heading')
+            job.line = None
+            return True
+        self.cmd_pub.publish(Twist())
+        return False
+
+    @staticmethod
+    def _map_to_odom(line, slam, odom):
+        """A map-frame pose (x, y, th) in the odometry frame, given where the robot is in
+        both (taken while it stands still)."""
+        d = G.wrap(odom[2] - slam[2])
+        c, s_ = math.cos(d), math.sin(d)
+        dx, dy = line[0] - slam[0], line[1] - slam[1]
+        return (odom[0] + c * dx - s_ * dy, odom[1] + s_ * dx + c * dy,
+                G.wrap(line[2] + d))
 
     def _motion_tick(self):
         job = self.job
@@ -485,8 +551,26 @@ class RestockPorts:
             self.job = None
             self.cmd_pub.publish(Twist())
             return
+        if job.kind == 'drive' and job.line is not None and job.odom_line is None:
+            if not self._line_ready(job):
+                return
         x, y, th = self.odom
         cmd = Twist()
+        if job.kind == 'drive' and not job.aligned:
+            # anchored: first turn in place onto the heading that brings it to the line
+            target = self._line_target(job, x, y)
+            err = 0.0 if target is None else G.wrap(target - th)
+            if abs(err) <= math.radians(1.5) or job.odom_line is None:
+                job.aligned = True
+                job.start = (x, y, job.start[2])
+            elif job.turned == 0.0 and abs(err) <= math.radians(self.LINE_TURN_DEG):
+                job.aligned = True
+            else:
+                job.turned = 1.0                  # once turning, finish the turn
+                cmd.angular.z = self._turn_cmd(
+                    0.0, math.copysign(min(self.turn_speed, max(0.15, 1.5 * abs(err))), err))
+                self.cmd_pub.publish(cmd)
+                return
         if job.kind == 'drive':
             sx, sy, sth = job.start
             along = (x - sx) * math.cos(sth) + (y - sy) * math.sin(sth)
@@ -498,9 +582,16 @@ class RestockPorts:
                 return
             v = math.copysign(min(max(job.speed, self.v_floor),
                                   max(self.v_floor, 1.5 * abs(left))), left)
-            w = 2.0 * G.wrap(sth - th)                       # hold the heading
+            target = sth                                      # hold the heading
+            off = None                                        # m left of where to be
             if job.centered and job.amount > 0:
-                w += self._centering()
+                off = self._centering_offset()
+            if off is not None:
+                lim = math.radians(self.LINE_MAX_DEG)
+                target = G.wrap(sth - max(-lim, min(lim, self.center_gain * off)))
+            elif job.odom_line is not None:
+                target = self._line_target(job, x, y)
+            w = 2.0 * G.wrap(target - th)
             cmd.linear.x, cmd.angular.z = v, max(-0.4, min(0.4, w))
         else:
             job.turned += G.wrap(th - job.last_yaw)
@@ -515,18 +606,28 @@ class RestockPorts:
             cmd.angular.z = self._turn_cmd(0.0, w)
         self.cmd_pub.publish(cmd)
 
-    def _centering(self):
-        """Steer toward the middle of a trailer: compare the side walls on the LiDAR."""
+    # the trailer's side walls on the LiDAR (base_link): from beside the robot to the
+    # mouth ahead; inside |y| > CENTER_MIN_Y (the carried box and the forks are nearer)
+    CENTER_X = (-0.10, 0.40)
+    CENTER_MIN_Y = 0.08
+    CENTER_WIDTH = (0.25, 0.70)     # m between the walls: an opening, not something else
+
+    def _centering_offset(self):
+        """How far left [m] of the middle between the walls on both sides the robot is,
+        from the nearest wall points beside it and ahead of it; None when both walls
+        are not seen (outside the trailer, or the box blocks the view)."""
         pts = self._scan_points()
         if pts is None:
-            return 0.0
-        side = pts[(np.abs(pts[:, 0]) < 0.15)]
-        left = side[side[:, 1] > 0.05][:, 1]
-        right = -side[side[:, 1] < -0.05][:, 1]
+            return None
+        band = pts[(pts[:, 0] > self.CENTER_X[0]) & (pts[:, 0] < self.CENTER_X[1])]
+        left = band[band[:, 1] > self.CENTER_MIN_Y][:, 1]
+        right = -band[band[:, 1] < -self.CENTER_MIN_Y][:, 1]
         if left.size < 3 or right.size < 3:
-            return 0.0
-        err = 0.5 * (float(np.median(left)) - float(np.median(right)))   # >0: too far right
-        return max(-0.3, min(0.3, self.center_gain * err))
+            return None
+        lw, rw = float(np.percentile(left, 10)), float(np.percentile(right, 10))
+        if not self.CENTER_WIDTH[0] <= lw + rw <= self.CENTER_WIDTH[1]:
+            return None
+        return 0.5 * (rw - lw)
 
     def cancel_motion(self):
         for h in self.actions:
