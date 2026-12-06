@@ -178,7 +178,7 @@ class ProgramManager(Node):
         restock_only = restock_only or bool(deliver_only)
         # Debug: every detector on the whole mission (ArUco too), for the overlay
         self.vision_debug = bool(self.declare_parameter('vision_debug', False).value)
-        # real | placeholder: overrides the mode's forklift (program_manager.yaml)
+        # real | nofork (= placeholder): overrides the mode's forklift (program_manager.yaml)
         forklift_arg = str(self.declare_parameter('forklift', '').value or '').strip().lower()
         # wheels | laser: overrides the mode's odom_source (program_manager.yaml)
         odom_source = str(self.declare_parameter('odom_source', '').value or ''
@@ -223,9 +223,11 @@ class ProgramManager(Node):
             self.restock_cfg['restock'] = dict(self.restock_cfg['restock'] or {},
                                                debug_carry=deliver_only)
         if forklift_arg:
-            if forklift_arg not in ('real', 'placeholder'):
-                raise ValueError(f'forklift must be "real" or "placeholder", got "{forklift_arg}"')
+            if forklift_arg not in ('real', 'nofork', 'placeholder'):
+                raise ValueError(f'forklift must be "real" or "nofork", got "{forklift_arg}"')
             self.placeholders['forklift'] = forklift_arg
+        if self.placeholders.get('forklift') == 'nofork':
+            self.placeholders['forklift'] = 'placeholder'     # one name inside: when: rules
         self.forklift_placeholder = self.placeholders.get('forklift') == 'placeholder'
         if self.forklift_placeholder:
             # no lift: PickBox / SetDownBox only wait (the delivery is the real one)

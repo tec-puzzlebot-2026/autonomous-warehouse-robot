@@ -97,23 +97,27 @@ modes:
       forklift_port: /dev/serial/by-id/usb-SIPEED_JTAG_Debugger_FactoryAIOT_Pro-if01-port0
       forklift_calibration: ~/forklift_ws/calibracion_elevador.json
       forklift_socket: /tmp/control_forklift-mission.sock
-      # forklift: real = the lift below (forklift_controller, forklift_operate, the
-      # bridge); placeholder = NO lift: forklift_controller / forklift_operate are not
-      # started and PickBox and SetDownBox each just wait 2 s (forklift_placeholder).
-      # Everything else is the real thing: the docking in front of the box, the
-      # delivery (its company's dock; unknown docks: the openings near the drop zone,
-      # their logos read) and the set-down inside. At launch: forklift:=real | placeholder.
-      forklift: placeholder
+      # forklift: real = the lift (forklift_controller, forklift_operate_when_ready,
+      # forklift_support_case, the bridge: the teammate's tested camera-case pick);
+      # nofork (= placeholder) = NO lift: none of those start and PickBox and
+      # SetDownBox each just wait 2 s (forklift_placeholder). Everything else is the
+      # real thing: the docking in front of the box, the delivery (its company's dock;
+      # unknown docks: the openings near the drop zone, their logos read) and the
+      # set-down inside. At launch: forklift:=real | nofork.
+      forklift: real
       # Real robot only (the sim keeps its own): the three models' confidence threshold
       # (logos, far boxes, the near box), and the near box the docking measures: closest
       # (the one straight ahead, nearest; neighbours ignored) or largest.
       vision_conf: 0.80
       box_target_select: closest
       forklift_placeholder_cmd: "ros2 run main_ros forklift_placeholder --ros-args -p use_sim_time:=false -p pick_duration_s:=2.0 -p set_down_duration_s:=2.0"
-      # PickBox / SetDownBox: the bridge runs pick_back (pick_real.json, the CAD numbers
-      # of the sim) on the real lift; pick_back drives on /forklift/pick_cmd_vel and the
-      # bridge copies it to the relay (/cmd_vel_in). Used with forklift: real.
-      forklift_cmd: "ros2 run main_ros forklift_bridge --ros-args -p use_sim_time:=false -p pick_config:=pick_real.json -p base_cmd_topic:=/cmd_vel_in"
+      # PickBox / SetDownBox: the bridge runs pick_back on the real lift with the
+      # teammate's three-case config (pick_real_10cm_classical_trial.json: the classical
+      # face finder, fork heights per support case PISO / RACK / PLATAFORMA). A mission
+      # pick waits for a stable /forklift/support_case and lifts to that case's height.
+      # pick_back drives on /forklift/pick_cmd_vel and the bridge copies it to the relay
+      # (/cmd_vel_in). Used with forklift: real.
+      forklift_cmd: "ros2 run main_ros forklift_bridge --ros-args -p use_sim_time:=false -p pick_config:=pick_real_10cm_classical_trial.json -p base_cmd_topic:=/cmd_vel_in -p case_wait_s:=10.0"
       # Odometry: wheels = the Hackerboard encoders (rad/s) with Chris's calibration
       # (navigation/calibration/motion/motion_model.yaml: a radius per wheel, the
       # wheelbase, the noise); laser = rf2o LiDAR scan matching, the backup. Also at
@@ -219,7 +223,7 @@ stale_process_patterns:
   - 'lib/main_ros/differential_drive( |$)'
   - 'lib/robot_state_publisher/robot_state_publisher( |$)'
   - 'lib/rf2o_laser_odometry/rf2o_laser_odometry_node( |$)'
-  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_controller)( |$)'
+  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_operate_when_ready|forklift_controller|forklift_support_case)( |$)'
 
 # =============================================================================
 # Steps, started in this order. Each waits for its readiness checks before
@@ -468,7 +472,7 @@ steps:
   # (forklift/target_height_mm in, current_height_mm, state, the IR readings out).
   - name: forklift_controller
     modes: [real]
-    when: {forklift: real}        # not with forklift: placeholder
+    when: {forklift: real}        # not with forklift: nofork
     stage: restocking
     cmd: "ros2 run main_ros forklift_controller --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket}"
     ready:
@@ -476,15 +480,29 @@ steps:
     timeout_s: 20
     hint: "The Tang on USB (ls /dev/serial/by-id/: forklift_port), the lift calibration file (forklift_calibration; ros2 run main_ros forklift_calibrate writes it), nobody else on the port."
 
+  # The teammate's starter: waits (up to 60 s) for real telemetry from the Tang and
+  # a valid calibration, then runs forklift_operate (as in his forklift_real_trial).
   - name: forklift_operate
     modes: [real]
-    when: {forklift: real}        # not with forklift: placeholder
+    when: {forklift: real}        # not with forklift: nofork
     stage: restocking
-    cmd: "ros2 run main_ros forklift_operate --calibration {forklift_calibration} --socket {forklift_socket} --ros-args -p use_sim_time:=false"
+    cmd: "ros2 run main_ros forklift_operate_when_ready --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket} --timeout 60"
     ready:
       - message: /forklift/current_height_mm
-    timeout_s: 30
+    timeout_s: 75
     hint: "forklift_controller must be running (its socket: forklift_socket); the Tang answering on its serial port."
+
+  # The camera's support case in front of the forks (PISO, RACK, PLATAFORMA) on
+  # /forklift/support_case: the bridge picks the fork height from it.
+  - name: forklift_support_case
+    modes: [real]
+    when: {forklift: real}
+    stage: restocking
+    cmd: "ros2 run main_ros forklift_support_case --image-topic /camera/image_rect --rate-hz 5"
+    ready:
+      - message: /forklift/support_case
+    timeout_s: 30
+    hint: "The camera (/camera/image_rect) must be publishing."
 
   # PickBox / SetDownBox server (forklift_cmd per mode above): forklift_bridge
   # (control_forklift's pick_back) on sim_forklift (sim) or forklift_operate (real).
@@ -495,7 +513,7 @@ steps:
       - action: /forklift/pick_box
       - action: /forklift/set_down_box
     timeout_s: 30
-    hint: "pick_config (config/forklift/pick_sim.json | pick_real.json) must load: the bridge's log says why not."
+    hint: "pick_config (config/forklift/pick_sim.json | pick_real_10cm_classical_trial.json) must load: the bridge's log says why not."
 
   # ── visualization: Foxglove bridge next to the robot software ────────────
   # The host's Foxglove Studio connects to ws://<robot address>:8765, so the

@@ -17,6 +17,11 @@ back out to the start pose), on top of `forklift_operate` (the real Tang board) 
               relays its drive commands to the base, reports its phases as feedback,
               and answers success on "Done", failure on "Error: <reason>".
               The camera-case trial sends direct fork goals of 0, 21 or 60 mm.
+              With a three-case pick config (camera_case_heights_mm, e.g.
+              pick_real_10cm_classical_trial.json) a mission goal (floor / first) is
+              turned into the teammate's tested camera-case pick: the bridge waits for
+              a stable /forklift/support_case (PISO, RACK, PLATAFORMA, from
+              forklift_support_case) and runs pick_back at that case's fork height.
   SetDownBox  the teammate's tested deposit (SimForklift check_physics: pick, carry,
               deposit): lower the forks to the bottom (set_down_height_mm, 0), wait
               for ARRIVED, then let the box settle on its runners (set_down_settle_s)
@@ -35,6 +40,8 @@ Parameters:
   set_down_height_mm  lift height for the deposit (default 0: forks at the bottom)
   set_down_settle_s   still time after ARRIVED, the box settles (default 1.0, ROS time)
   pick_timeout_s      give up on a pick after this long (default 240, wall time)
+  case_wait_s         three-case config: how long a mission pick waits for a stable
+                      support case before it fails (default 8, wall time)
 """
 # Author: Raymundo Gomez
 
@@ -77,6 +84,7 @@ class ForkliftBridge(Node):
         self.set_down_settle = float(p('set_down_settle_s', 1.0).value)
         self.pick_timeout = float(p('pick_timeout_s', 240.0).value)
         self.set_down_timeout = float(p('set_down_timeout_s', 30.0).value)
+        self.case_wait = float(p('case_wait_s', 8.0).value)
         with open(self.cfg_file) as f:
             self.pick_cfg = json.load(f)
         self.pick_cmd_topic = self.pick_cfg.get('cmd_vel_topic', '/cmd_vel_in')
@@ -96,6 +104,13 @@ class ForkliftBridge(Node):
                                  callback_group=group)
         self.create_subscription(String, 'forklift/state', self.on_lift_state, 10,
                                  callback_group=group)
+        # Three-case pick config: {PISO|RACK|PLATAFORMA: fork goal mm} and the camera
+        # classifier's last stable case (label, wall time).
+        self.case_heights = self.pick_cfg.get('camera_case_heights_mm')
+        self.case = ('', 0.0)
+        if self.case_heights is not None:
+            self.create_subscription(String, '/forklift/support_case', self.on_case, 10,
+                                     callback_group=group)
         self.lock = threading.Lock()
         ActionServer(self, PickBox, '/forklift/pick_box', self.execute_pick,
                      callback_group=group, goal_callback=self.accept,
@@ -130,6 +145,26 @@ class ForkliftBridge(Node):
     def on_result(self, msg):
         self.status['result'] = msg.data
 
+    def on_case(self, msg):
+        self.case = (msg.data.strip(), time.monotonic())
+
+    def wait_support_case(self, goal_handle, fresh_s=2.5):
+        """A stable support case (one of the config's) within case_wait_s:
+        (label, ''), (None, reason) or (None, 'canceled')."""
+        deadline = time.monotonic() + self.case_wait
+        self.feedback(goal_handle, PickBox, 'waiting for the support case (camera)')
+        last = ''
+        while time.monotonic() < deadline:
+            if goal_handle.is_cancel_requested:
+                return None, 'canceled'
+            label, at = self.case
+            if label in self.case_heights and time.monotonic() - at <= fresh_s:
+                return label, ''
+            last = label if time.monotonic() - at <= fresh_s else ''
+            time.sleep(0.05)
+        seen = f'last "{last}"' if last else 'no /forklift/support_case (forklift_support_case?)'
+        return None, f'no stable support case in {self.case_wait:.0f} s ({seen})'
+
     def on_lift_state(self, msg):
         if msg.data.startswith('GOAL_SENT'):
             self.status['lift_ack'] = True      # published once: do not miss it between polls
@@ -156,6 +191,24 @@ class ForkliftBridge(Node):
             return result
         expected_forward = None
         expected_support = None
+        if (self.case_heights is not None and g.box_id != 'real_pick_trial'
+                and level in ('floor', 'first')):
+            # A mission goal on the three-case config: the camera case decides the forks.
+            label, why = self.wait_support_case(goal_handle)
+            if label is None:
+                if why == 'canceled':
+                    goal_handle.canceled()
+                    result.success, result.reason = False, 'canceled'
+                    return result
+                goal_handle.succeed()
+                result.success, result.reason = False, why
+                self.get_logger().warn(f'PickBox {g.box_id}: ' + why)
+                return result
+            expected_support = float(self.case_heights[label])
+            self.get_logger().info(f'PickBox {g.box_id}: asked {level}, camera case {label}: '
+                                   f'forks to {expected_support:g} mm')
+            level = 'measured'
+            return self.finish_pick(goal_handle, g, result, level, None, expected_support)
         if level == 'measured':
             expected_support = float(g.support_height_mm)
             if (self.pick_cfg.get('face_source') != 'classical' or
@@ -185,6 +238,10 @@ class ForkliftBridge(Node):
                 result.success = False
                 result.reason = 'distancia guardada fuera de la ventana de toma'
                 return result
+        return self.finish_pick(goal_handle, g, result, level, expected_forward,
+                                expected_support)
+
+    def finish_pick(self, goal_handle, g, result, level, expected_forward, expected_support):
         with self.lock:
             ok, reason, canceled = self.run_pick(goal_handle, g.box_id, level,
                                                  expected_forward, expected_support)

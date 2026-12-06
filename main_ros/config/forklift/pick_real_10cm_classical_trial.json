@@ -12,9 +12,9 @@
   "floor_level_mm": 0,
   "first_level_mm": 20,
   "fork_clearance_mm": 3,
-  "insertion_depth_m": 0.0999,
+  "insertion_depth_m": 0.075,
   "lift_travel_mm": 15,
-  "min_pick_distance_m": 0.218,
+  "min_pick_distance_m": 0.225,
   "max_pick_distance_m": 0.368,
   "max_lateral_error_m": 0.018,
   "rear_clearance_m": 0.1,
@@ -69,12 +69,12 @@
   "floor_insert_height_mm": 0.0,
   "camera_case_heights_mm": {
     "PISO": 0.0,
-    "RACK": 20.0,
+    "RACK": 28.5,
     "PLATAFORMA": 60.0
   },
   "camera_case_lift_travel_mm": {
     "PISO": 30.0,
     "RACK": 15.0,
-    "PLATAFORMA": 15.0
+    "PLATAFORMA": 30.0
   }
 }

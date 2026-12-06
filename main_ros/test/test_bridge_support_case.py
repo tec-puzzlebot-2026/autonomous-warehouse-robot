@@ -1,0 +1,126 @@
+"""forklift_bridge: a mission pick on the three-case config uses the camera's support case."""
+import importlib
+import os
+import sys
+import threading
+import time
+import types
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+
+
+def _import_bridge():
+    """The bridge module; without ROS, imported over stand-ins that are removed again
+    right after (other tests must not see a fake rclpy)."""
+    name = 'main_ros.manipulation.forklift_bridge'
+    if name in sys.modules:
+        return sys.modules[name]
+    try:
+        import rclpy  # noqa: F401
+        import warehouse_msgs  # noqa: F401
+        return importlib.import_module(name)
+    except ImportError:
+        pass
+    added = []
+
+    def mod(mname, **attrs):
+        m = types.ModuleType(mname)
+        m.__dict__.update(attrs)
+        if mname not in sys.modules:
+            sys.modules[mname] = m
+            added.append(mname)
+        return m
+
+    class _Any:
+        def __init__(self, *a, **k):
+            pass
+
+    class _Action:
+        class Goal:
+            LEVEL_FLOOR, LEVEL_1, LEVEL_2, LEVEL_MEASURED = 0, 1, 2, 3
+
+        class Result:
+            success, reason = False, ''
+
+        class Feedback:
+            phase = ''
+
+    mod('rclpy', init=lambda **k: None)
+    mod('rclpy.action', ActionServer=_Any, CancelResponse=_Any, GoalResponse=_Any)
+    mod('rclpy.callback_groups', ReentrantCallbackGroup=_Any)
+    mod('rclpy.executors', ExternalShutdownException=Exception, MultiThreadedExecutor=_Any)
+    mod('rclpy.node', Node=object)
+    mod('geometry_msgs')
+    mod('geometry_msgs.msg', Twist=_Any)
+    mod('std_msgs')
+    mod('std_msgs.msg', Float64=_Any, String=_Any)
+    mod('warehouse_msgs')
+    mod('warehouse_msgs.action', PickBox=_Action, SetDownBox=_Action)
+    try:
+        return importlib.import_module(name)
+    finally:
+        for mname in added:
+            sys.modules.pop(mname, None)
+
+
+class _Goal:
+    def __init__(self, level, box_id='box_01'):
+        self.request = types.SimpleNamespace(box_id=box_id, level=level, distance=0.12,
+                                             support_height_mm=0.0)
+        self.state = None
+
+    is_cancel_requested = False
+
+    def succeed(self):
+        self.state = 'succeeded'
+
+    def canceled(self):
+        self.state = 'canceled'
+
+    def publish_feedback(self, _fb):
+        pass
+
+
+def _bridge(case=None, case_wait=0.3):
+    fb = _import_bridge()
+    b = object.__new__(fb.ForkliftBridge)
+    b.case_heights = {'PISO': 0.0, 'RACK': 28.5, 'PLATAFORMA': 60.0}
+    b.case = (case, time.monotonic()) if case else ('', 0.0)
+    b.case_wait = case_wait
+    b.pick_cfg = {'face_source': 'classical', 'lift_max_height_mm': 246,
+                  'camera_case_heights_mm': b.case_heights, 'first_level_mm': 20,
+                  'min_pick_distance_m': 0.225, 'max_pick_distance_m': 0.368}
+    b.lock = threading.Lock()
+    b.calls = []
+    b.run_pick = lambda gh, box, level, fwd=None, sup=None: (
+        b.calls.append((level, fwd, sup)) or (True, '', False))
+    b.get_logger = lambda: types.SimpleNamespace(info=lambda *_: None, warn=lambda *_: None)
+    return b
+
+
+def test_mission_floor_goal_on_a_rack_case_lifts_to_the_rack_height():
+    b = _bridge('RACK')
+    res = b.execute_pick(_Goal(level=0))
+    assert res.success and b.calls == [('measured', None, 28.5)]
+
+
+def test_mission_first_goal_on_the_floor_case_uses_zero():
+    b = _bridge('PISO')
+    assert b.execute_pick(_Goal(level=1)).success
+    assert b.calls == [('measured', None, 0.0)]
+
+
+def test_no_stable_case_fails_without_moving():
+    b = _bridge(None, case_wait=0.2)
+    res = b.execute_pick(_Goal(level=0))
+    assert not res.success and 'support case' in res.reason and b.calls == []
+    b = _bridge('SIN_CLASIFICAR', case_wait=0.2)
+    assert not b.execute_pick(_Goal(level=0)).success and b.calls == []
+
+
+def test_the_trial_keeps_its_own_path():
+    b = _bridge('RACK')
+    g = _Goal(level=0, box_id='real_pick_trial')
+    g.request.distance = 0.30
+    assert b.execute_pick(g).success
+    assert b.calls == [('floor', 0.30, None)]

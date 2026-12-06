@@ -249,7 +249,7 @@ restock:
   nav_timeout_s: 120.0
   align_timeout_s: 45.0
   drive_timeout_s: 20.0
-  pick_timeout_s: 120.0      # ask the forklift teammate how long a pick takes
+  pick_timeout_s: 240.0      # the real camera-case pick (the bridge gives up at 240 s too)
   set_down_timeout_s: 90.0
 
   # ── localization (restocking mode) ────────────────────────────────────────

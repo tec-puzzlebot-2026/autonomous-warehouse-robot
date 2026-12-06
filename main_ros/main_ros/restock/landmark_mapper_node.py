@@ -90,7 +90,7 @@ class LandmarkMapper(Node):
         self.max_pose_age = float(p('max_pose_age_s', 0.3).value)
         self.max_turn_rate = float(p('max_turn_rate', 0.5).value)
         self.min_logo_conf = float(p('min_logo_conf', 0.6).value)
-        self.markers = LandmarkSet(int(p('min_marker_sightings', 5).value), 0.15)
+        self.markers = LandmarkSet(int(p('min_marker_sightings', 4).value), 0.15)
         self.logos = LandmarkSet(int(p('min_logo_sightings', 3).value), 0.25)
         self.cam = None
         self.pose = None

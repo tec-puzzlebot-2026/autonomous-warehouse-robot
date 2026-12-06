@@ -125,19 +125,26 @@ def test_covariance_is_published_from_P():
 
 
 def test_the_real_robot_starts_the_lift_and_the_bridge_with_the_real_pick_config():
-    names = _steps('real', forklift='real')
-    assert names.index('forklift_controller') < names.index('forklift_operate') \
-        < names.index('forklift')
-    assert 'sim_forklift' not in names and 'sim_forklift' in _steps('sim')
+    for names in (_steps('real'), _steps('real', forklift='real')):   # real is the default
+        assert names.index('forklift_controller') < names.index('forklift_operate') \
+            < names.index('forklift')
+        assert names.index('forklift_support_case') < names.index('forklift')
+    assert 'sim_forklift' not in _steps('real') and 'sim_forklift' in _steps('sim')
     real = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['modes']['real']
+    assert real['placeholders']['forklift'] == 'real'
     cmd = real['placeholders']['forklift_cmd']
-    assert 'forklift_bridge' in cmd and 'pick_real.json' in cmd
+    assert 'forklift_bridge' in cmd and 'pick_real_10cm_classical_trial.json' in cmd
+    steps = {s['name']: s for s in yaml.safe_load(
+        open(CONFIG / 'program_manager.yaml'))['steps']}
+    assert 'forklift_operate_when_ready' in steps['forklift_operate']['cmd']
 
 
-def test_forklift_placeholder_skips_the_lift_scripts():
+def test_forklift_nofork_skips_the_lift_scripts():
+    # program_manager maps forklift:=nofork to placeholder before the steps load
     names = _steps('real', forklift='placeholder')
     assert 'forklift' in names
-    assert 'forklift_controller' not in names and 'forklift_operate' not in names
+    assert not {'forklift_controller', 'forklift_operate',
+                'forklift_support_case'} & set(names)
     real = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['modes']['real']
     cmd = real['placeholders']['forklift_placeholder_cmd']
     assert 'forklift_placeholder' in cmd and 'pick_duration_s:=2.0' in cmd
