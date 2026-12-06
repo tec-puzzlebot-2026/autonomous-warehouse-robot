@@ -14,11 +14,44 @@ try:                                    # pip install zxing-cpp (optional, much 
 except ImportError:                     # pragma: no cover - depends on the machine
     zxingcpp = None
 
+try:                                    # pip install pyzbar (uses the system libzbar0)
+    from pyzbar import pyzbar           # fallback where zxing-cpp does not build (Jetson:
+except ImportError:                     # gcc 8) and OpenCV has no QUIRC (Jetson 4.2: it
+    pyzbar = None                       # finds codes but can never decode them)
+
 _CLAHE = None
 
 
 def zxing_available():
     return zxingcpp is not None
+
+
+def zbar_available():
+    return pyzbar is not None
+
+
+def _zbar(images, scales):
+    """[(text, 4x2 corners in the ORIGINAL image's pixels)] with pyzbar, same as _zxing."""
+    if pyzbar is None:
+        return []
+    for scale in scales:
+        for img0 in images:
+            img = img0 if scale == 1.0 else cv2.resize(
+                img0, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            try:
+                res = pyzbar.decode(img, symbols=[pyzbar.ZBarSymbol.QRCODE])
+            except Exception:           # noqa: BLE001 - a bad frame, not a crash
+                res = []
+            found = []
+            for r in res:
+                text = (r.data or b'').decode('utf-8', 'replace').strip()
+                if not text or len(r.polygon) != 4:
+                    continue
+                pts = [(p.x / scale, p.y / scale) for p in r.polygon]
+                found.append((text, np.asarray(pts, np.float32)))
+            if found:
+                return found
+    return []
 
 
 def _zxing(images, scales):
@@ -63,7 +96,7 @@ def _decode(gray, detector):
     found = []
     try:
         ok, texts, points, _ = detector.detectAndDecodeMulti(gray)
-    except cv2.error:
+    except (cv2.error, AttributeError):  # AttributeError: OpenCV < 4.3 (Jetson 4.2) has no Multi
         ok, texts, points = False, (), None
     if ok and points is not None:
         for text, pts in zip(texts, points):
@@ -114,7 +147,8 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
     # cartons), as is, then enlarged for small codes (not a big frame)
     zx_scales = [1.0] + ([2.0, 3.0] if frame.shape[1] <= 800 else
                          [1.5] if frame.shape[1] <= 1400 else [])
-    found = _zxing(images[::-1], zx_scales)
+    found = _zxing(images[::-1], zx_scales) or (
+        _zbar(images[::-1], zx_scales) if zxingcpp is None else [])
     if found:
         return _report(found, 1.0, companies, known)
     # Each detector, at the given scale, then contrast-equalized, then enlarged (a
@@ -171,7 +205,7 @@ def locate_qr(frame, detector):
         return []
     try:
         ok, points = detector.detectMulti(gray)
-    except cv2.error:
+    except (cv2.error, AttributeError):  # OpenCV < 4.3 has no detectMulti
         ok, points = False, None
     if not ok or points is None:
         try:

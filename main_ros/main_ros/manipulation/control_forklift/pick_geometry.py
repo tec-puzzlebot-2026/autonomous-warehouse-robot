@@ -3,6 +3,8 @@
 Distances are metres except fields ending in _mm. IR calibration lives in the
 Tang bitstream and is intentionally not altered here.
 """
+from __future__ import annotations
+
 from dataclasses import dataclass, fields
 import json
 import math
@@ -34,6 +36,8 @@ class PickConfig:
     max_lateral_error_m: float = .018
     rear_clearance_m: float = .10
     front_clearance_m: float = .045
+    require_lidar_for_forward: bool = True
+    require_lidar_for_reverse: bool = True
     max_drive_speed_mps: float = .045
     max_reverse_speed_mps: float = .045
     observation_seconds: float = 4.0
@@ -62,6 +66,17 @@ class PickConfig:
     # the forks; a box whose face sits farther from them: set this to the reading [mm]
     # under which a sensor counts as covered (0 = only the "closer than 12 cm" states)
     ir_cover_mm: float = 0.0
+    # simulation only: push a base that is commanded but stands still (pick_back STALL_S)
+    unstick_kicks: bool = False
+    camera_height_above_floor_m: float = 0.24
+    box_height_m: float = 0.12
+    floor_insert_height_mm: float | None = None
+    pallet_height_mm: float = 20.0
+    pallet_hsv_lower: tuple = (85, 50, 25)
+    pallet_hsv_upper: tuple = (135, 255, 255)
+    pallet_support_zero_offset_mm: float = 0.0
+    camera_case_heights_mm: dict | None = None
+    camera_case_lift_travel_mm: dict | None = None
 
     @classmethod
     def load(cls, path):
@@ -75,7 +90,7 @@ class PickConfig:
         unknown = sorted(set(data) - {f.name for f in fields(cls)})
         if unknown:
             raise ValueError("Campos desconocidos: " + ", ".join(unknown))
-        for key in ("hsv_lower", "hsv_upper"):
+        for key in ("hsv_lower", "hsv_upper", "pallet_hsv_lower", "pallet_hsv_upper"):
             if key in data:
                 data[key] = tuple(data[key])
         config = cls(**data)
@@ -93,7 +108,8 @@ class PickConfig:
                     "min_pick_distance_m", "max_pick_distance_m", "max_lateral_error_m",
                     "rear_clearance_m", "front_clearance_m", "max_drive_speed_mps",
                     "max_reverse_speed_mps", "observation_seconds", "observation_spread_m",
-                    "box_width_tolerance_m", "lift_tolerance_mm")
+                    "box_width_tolerance_m", "lift_tolerance_mm",
+                    "camera_height_above_floor_m", "box_height_m", "pallet_height_mm")
         if any(getattr(self, name) <= 0 for name in positive):
             raise ValueError("Las longitudes, velocidades y tiempos deben ser positivos")
         if not 0 <= self.floor_level_mm < self.first_level_mm < self.lift_max_height_mm:
@@ -128,14 +144,49 @@ class PickConfig:
         for name in ("odom_topic", "scan_topic", "image_topic", "camera_info_topic"):
             if not getattr(self, name).startswith("/"):
                 raise ValueError(f"{name} requiere nombre absoluto")
-        for hsv in (self.hsv_lower, self.hsv_upper):
+        for hsv in (self.hsv_lower, self.hsv_upper,
+                    self.pallet_hsv_lower, self.pallet_hsv_upper):
             if len(hsv) != 3 or any(not isinstance(x, int) or not 0 <= x <= 255 for x in hsv):
                 raise ValueError("HSV inválido")
         if any(a > b for a, b in zip(self.hsv_lower, self.hsv_upper)):
             raise ValueError("hsv_lower debe ser <= hsv_upper")
-        if self.face_source not in ("ir", "rgb") or \
+        if any(a > b for a, b in zip(self.pallet_hsv_lower, self.pallet_hsv_upper)):
+            raise ValueError("pallet_hsv_lower debe ser <= pallet_hsv_upper")
+        if abs(self.pallet_support_zero_offset_mm) > 15:
+            raise ValueError("Corrección de cero del pallet fuera de ±15 mm")
+        if self.floor_insert_height_mm is not None and not 0 <= self.floor_insert_height_mm <= self.lift_max_height_mm:
+            raise ValueError("Altura de inserción en piso inválida")
+        if self.face_source not in ("ir", "rgb", "classical") or \
                 self.carry_sensor not in ("ir", "lidar", "ir_cover", "none"):
             raise ValueError("Fuentes de cara o confirmación inválidas")
+        if not isinstance(self.require_lidar_for_forward, bool):
+            raise ValueError("require_lidar_for_forward debe ser booleano")
+        if not isinstance(self.unstick_kicks, bool):
+            raise ValueError("unstick_kicks debe ser booleano")
+        if not isinstance(self.require_lidar_for_reverse, bool):
+            raise ValueError("require_lidar_for_reverse debe ser booleano")
+        if self.camera_case_heights_mm is not None:
+            levels = self.camera_case_heights_mm
+            if (not isinstance(levels, dict) or
+                    set(levels) != {"PISO", "RACK", "PLATAFORMA"} or
+                    any(not isinstance(v, (int, float)) or not math.isfinite(v) or
+                            v < 0 or v > self.lift_max_height_mm
+                            for v in levels.values()) or
+                    len(set(levels.values())) != 3):
+                raise ValueError("camera_case_heights_mm requiere tres metas distintas y válidas")
+            lifts = self.camera_case_lift_travel_mm
+            if lifts is not None and (not isinstance(lifts, dict) or set(lifts) != set(levels) or
+                    any(not isinstance(v, (int, float)) or not math.isfinite(v) or
+                            not 0 < v <= 60 for v in lifts.values())):
+                raise ValueError("camera_case_lift_travel_mm requiere tres subidas válidas")
+            if any(height + self.lift_travel_for_height_mm(height) > self.lift_max_height_mm
+                   for height in levels.values()):
+                raise ValueError("La altura de transporte excede la carrera del elevador")
+            if (self.face_source != "classical" or self.carry_sensor != "none" or
+                    self.require_lidar_for_forward or self.require_lidar_for_reverse):
+                raise ValueError("El modo de tres casos requiere cámara clásica, sin IR de carga ni LiDAR")
+        elif self.camera_case_lift_travel_mm is not None:
+            raise ValueError("camera_case_lift_travel_mm requiere camera_case_heights_mm")
         if self.vision_mode not in ("bands", "solid"):
             raise ValueError("vision_mode debe ser bands o solid")
         if self.static_transforms is not None:
@@ -153,10 +204,29 @@ class PickConfig:
                     raise ValueError(f"TF estática sin rotación para {frame}")
 
     def insert_height_mm(self, level_mm):
-        goal = level_mm + self.fork_clearance_mm - self.fork_tip_height_at_zero_mm
-        if not 0 <= goal <= self.lift_max_height_mm or goal+self.lift_travel_mm > self.lift_max_height_mm:
+        goal = (level_mm if self.camera_case_heights_mm is not None else
+                self.floor_insert_height_mm
+                if self.floor_insert_height_mm is not None and level_mm == self.floor_level_mm else
+                level_mm + self.fork_clearance_mm - self.fork_tip_height_at_zero_mm)
+        if (not 0 <= goal <= self.lift_max_height_mm or
+                goal + self.lift_travel_for_height_mm(goal) > self.lift_max_height_mm):
             raise ValueError("La altura de inserción/transporte excede la carrera del elevador")
         return goal
+
+    def lift_travel_for_height_mm(self, height):
+        case = self.case_for_height_mm(height)
+        if case is not None and self.camera_case_lift_travel_mm is not None:
+            return self.camera_case_lift_travel_mm[case]
+        return self.lift_travel_mm
+
+    def case_height_mm(self, label):
+        return None if self.camera_case_heights_mm is None else self.camera_case_heights_mm.get(label)
+
+    def case_for_height_mm(self, height):
+        if self.camera_case_heights_mm is None:
+            return None
+        return next((label for label, target in self.camera_case_heights_mm.items()
+                     if height == target), None)
 
 
 def stamp_seconds(stamp):
@@ -224,7 +294,7 @@ def find_box(frame, cfg):
     return candidates[0][1] if candidates else None
 
 
-def target_from_box(bounds, shape, camera_pose, intrinsics, forward, cfg):
+def target_from_box(bounds, shape, camera_pose, intrinsics, forward, cfg, *, require_alignment=True):
     x1, y1, x2, y2 = bounds
     h, w = shape[:2]
     if x1 <= 3 or x2 >= w-3 or (not cfg.allow_vertical_crop and (y1 <= 3 or y2 >= h-3)):
@@ -252,7 +322,7 @@ def target_from_box(bounds, shape, camera_pose, intrinsics, forward, cfg):
     if abs(width-cfg.box_width_m) > cfg.box_width_tolerance_m:
         raise ValueError(f"Ancho RGB {width:.3f} m difiere del medido")
     lateral = float(points[1][1])
-    if abs(lateral) > cfg.max_lateral_error_m:
+    if require_alignment and abs(lateral) > cfg.max_lateral_error_m:
         raise ValueError(f"Caja desalineada {1000*lateral:+.0f} mm")
     return lateral, width, forward
 

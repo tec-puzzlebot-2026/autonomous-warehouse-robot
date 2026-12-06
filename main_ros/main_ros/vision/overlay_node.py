@@ -72,7 +72,9 @@ def bgr_to_image(img, header):
     m.header = header
     m.height, m.width = img.shape[:2]
     m.encoding, m.is_bigendian, m.step = 'bgr8', 0, img.shape[1] * 3
-    m.data = np.ascontiguousarray(img).tobytes()
+    # array.array, not bytes: rclpy (Humble) checks a bytes value byte by byte, which costs
+    # ~1.4 s per 640x480 frame on the Jetson (the overlay ran at < 1 fps); this is ~10 ms
+    m.data = array.array('B', np.ascontiguousarray(img).tobytes())
     return m
 
 

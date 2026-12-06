@@ -29,10 +29,13 @@ def calib_dir(path=None):
 def motion_dir():
     """Folder with motion_model.yaml (analyze_motion_noise output)."""
     if _NAV:
-        import main_ros
-        d = pathlib.Path(main_ros.__file__).resolve().parent / 'navigation' / 'calibration' / 'motion'
-        if d.is_dir():
-            return d
+        here = pathlib.Path(__file__).resolve()
+        for p in here.parents:
+            if p.name == 'main_ros' and (p / '__init__.py').is_file():
+                candidate = p / 'navigation' / 'calibration' / 'motion'
+                if candidate.is_dir():
+                    return candidate
+                break
     return calib_dir() / 'motion'
 
 

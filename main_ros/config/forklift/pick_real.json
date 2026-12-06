@@ -21,14 +21,14 @@
   "front_clearance_m": 0.045,
   "max_drive_speed_mps": 0.045,
   "max_reverse_speed_mps": 0.045,
-  "observation_seconds": 4,
+  "observation_seconds": 2,
   "observation_spread_m": 0.018,
   "box_width_tolerance_m": 0.045,
   "base_frame": "base_link",
   "cmd_vel_topic": "/forklift/pick_cmd_vel",
   "odom_topic": "/wheel/odom",
   "scan_topic": "/laser_scan",
-  "image_topic": "/camera/image_raw",
+  "image_topic": "/camera/image_rect",
   "camera_info_topic": "/camera/camera_info",
   "hsv_lower": [
     8,
@@ -56,8 +56,11 @@
       ]
     }
   },
-  "face_source": "ir",
+  "face_source": "classical",
   "carry_sensor": "ir_cover",
   "allow_vertical_crop": true,
-  "check_ir_during_insertion": false
+  "check_ir_during_insertion": false,
+  "camera_height_above_floor_m": 0.24,
+  "box_height_m": 0.12,
+  "floor_insert_height_mm": 0.0
 }

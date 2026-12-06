@@ -283,6 +283,8 @@ metadata.yaml
 *.tif
 *.tiff
 *.webp
+# real camera frames the forklift tests read
+!main_ros/test/fixtures/*.png
 
 # video / audio
 *.mp4

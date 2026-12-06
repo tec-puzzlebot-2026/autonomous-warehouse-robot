@@ -14,7 +14,9 @@ from std_srvs.srv import Trigger
 from .calibration import CONTROL_WINDOW_COUNTS
 from .client import ControllerClient
 from .link import DEFAULT_PORT
-from .protocol import IRReading, Position, Status, config, goal, signed_frame, simple
+from .protocol import (BottomSwitch, BottomSwitchD5, IRReading, Position,
+                       SWITCH_TELEMETRY_MAX_AGE, Status,
+                       completed_zero_at_switch, config, goal, simple)
 
 
 class ForkliftNode(Node):
@@ -50,8 +52,16 @@ class ForkliftNode(Node):
         self.startup_time = time.monotonic()
         self.latest_relative = None
         self.latest_relative_at = 0.0
+        self.bottom_d3_pressed = None
+        self.bottom_d5_pressed = None
+        self.bottom_d3_at = 0.0
+        self.bottom_d5_at = 0.0
+        self.startup_home_requested = False
+        self.startup_homed = False
         self.current_pub = self.create_publisher(Float64, "forklift/current_height_mm", 10)
         self.state_pub = self.create_publisher(String, "forklift/state", 10)
+        self.bottom_switch_pub = self.create_publisher(String, "forklift/bottom_switch_state", 10)
+        self.bottom_d5_switch_pub = self.create_publisher(String, "forklift/bottom_d5_switch_state", 10)
         self.ir_distance_pub = self.create_publisher(Float64, "forklift/ir_distance_mm", 10)
         self.ir_adc_pub = self.create_publisher(Int32, "forklift/ir_adc", 10)
         self.ir_state_pub = self.create_publisher(String, "forklift/ir_state", 10)
@@ -70,11 +80,10 @@ class ForkliftNode(Node):
                               self.calibration.margin_counts,
                               self.arrival_tolerance_counts,
                               self.arrival_tolerance_counts))
-        self.get_logger().info("Configuración enviada. La B anclada se cargará automáticamente; espera READY_STOPPED.")
+        self.get_logger().info("Configuración enviada. Esperando D3/D5 para buscar el cero físico.")
         self.get_logger().info(
-            f"Ventana única: ±{self.arrival_tolerance_counts} cuentas para parada "
-            f"y llegada, en B y en cualquier altura. Verificación ROS "
-            f"{self.settle_seconds:g} s después de estabilizarse.")
+            f"Alturas positivas: ±{self.arrival_tolerance_counts} cuentas. "
+            "Meta 0: contacto estable de D3 o D5; B se actualiza al confirmarlo.")
 
     def publish_state(self, state: str) -> None:
         self.state_pub.publish(String(data=state))
@@ -98,6 +107,10 @@ class ForkliftNode(Node):
             except Exception as exc:
                 self.fail(f"No se pudo cancelar la meta: {exc}")
                 return
+        if self.startup_home_requested and not self.startup_homed:
+            # Una lectura intermitente no debe dejar el elevador en FAULT.
+            # Sólo una nueva orden G0 con contacto confirmado habilita alturas.
+            self.startup_home_requested = False
         self.get_logger().warn(reason)
         self.recoverable_reason = reason
         self.publish_state("GOAL_NOT_REACHED: " + reason)
@@ -121,7 +134,8 @@ class ForkliftNode(Node):
             self.arrived_goal = None
             self.drift_since = None
             self.recoverable_reason = None
-            self.publish_state("STOPPED")
+            self.startup_home_requested = False
+            self.publish_state("STOPPED" if not self.fault else "FAULT: " + self.fault)
             response.success = True
             response.message = "Parada solicitada a la FPGA"
         except Exception as exc:
@@ -134,11 +148,25 @@ class ForkliftNode(Node):
         if self.fault:
             self.get_logger().warn("Meta ignorada: falla de protección activa")
             return
+        if not self.startup_homed and message.data != 0.0:
+            self.get_logger().warn("Meta ignorada: primero confirma el cero físico en D3/D5")
+            return
         if self.mode != "R" or time.monotonic() - self.last_status > 0.8:
             self.get_logger().warn("Meta ignorada: plataforma sin referencia o sin telemetría reciente")
             return
         if self.busy or self.goal_sent_at is not None:
             self.get_logger().warn("Meta ignorada: hay un movimiento en curso")
+            return
+        now = time.monotonic()
+        if message.data == 0.0 and not (
+                self.bottom_d3_pressed is not None and
+                self.bottom_d5_pressed is not None and
+                now - self.bottom_d3_at <= SWITCH_TELEMETRY_MAX_AGE and
+                now - self.bottom_d5_at <= SWITCH_TELEMETRY_MAX_AGE):
+            # No se perdió la referencia: esperar datos y permitir otro I/G0.
+            # La Tang exige ambas lecturas frescas para habilitar el motor;
+            # cualquiera de los dos contactos PRESIONADO confirma el cero.
+            self.publish_state("WAIT_SWITCH_DATA: esperando D3/D5 recientes")
             return
         try:
             target = self.calibration.mm_to_counts(message.data)
@@ -160,6 +188,8 @@ class ForkliftNode(Node):
         self.expected_goal = target
         self.requested_mm = message.data
         self.goal_sent_at = time.monotonic()
+        if target == 0 and not self.startup_homed:
+            self.startup_home_requested = True
         self.goal_acknowledged = False
         self.stopped_since = None
         self.arrived_goal = None
@@ -169,12 +199,24 @@ class ForkliftNode(Node):
                            f"ventana {arrival_counts} cuentas)")
 
     def tick(self) -> None:
-        if self.fault:
-            return
+        faulted = self.fault is not None
+        if faulted:
+            self.publish_state("FAULT: " + self.fault)
         try:
             now = time.monotonic()
             for event in self.link.poll():
-                if isinstance(event, IRReading):
+                if isinstance(event, (BottomSwitch, BottomSwitchD5)):
+                    pressed = event.pressed if event.fresh else None
+                    label = "SIN_DATOS" if pressed is None else "PRESIONADO" if pressed else "LIBRE"
+                    if isinstance(event, BottomSwitch):
+                        self.bottom_d3_pressed = pressed
+                        self.bottom_d3_at = now if event.fresh else 0.0
+                        self.bottom_switch_pub.publish(String(data=label))
+                    else:
+                        self.bottom_d5_pressed = pressed
+                        self.bottom_d5_at = now if event.fresh else 0.0
+                        self.bottom_d5_switch_pub.publish(String(data=label))
+                elif isinstance(event, IRReading):
                     labels = ("OK", "LIMITE_12_CM", "LIMITE_80_CM",
                               "MENOR_12_CM", "MAYOR_RANGO",
                               "LECTURA_INESTABLE", "SIN_CALIBRACION")
@@ -196,6 +238,9 @@ class ForkliftNode(Node):
                         distance_pub.publish(Float64(data=float(event.distance_mm)))
                         if event.sensor == 1:
                             self.ir_distance_pub.publish(Float64(data=float(event.distance_mm)))
+                elif faulted:
+                    # Un fallo detiene las órdenes, no el diagnóstico de Nano/Tang.
+                    continue
                 elif isinstance(event, Position):
                     if event.relative is None:
                         self.latest_raw = event.raw
@@ -203,9 +248,10 @@ class ForkliftNode(Node):
                     if event.relative is not None and self.mode == "R":
                         self.latest_relative = event.relative
                         self.latest_relative_at = now
-                        direction = 1 if self.calibration.signed_span_counts > 0 else -1
-                        height_counts = direction * (event.raw - self.calibration.operational_bottom_counts)
-                        self.current_pub.publish(Float64(data=self.calibration.counts_to_mm(height_counts)))
+                        if self.startup_homed:
+                            direction = 1 if self.calibration.signed_span_counts > 0 else -1
+                            height_counts = direction * (event.raw - self.calibration.operational_bottom_counts)
+                            self.current_pub.publish(Float64(data=self.calibration.counts_to_mm(height_counts)))
                 elif isinstance(event, Status):
                     self.last_status = now
                     self.mode = event.mode
@@ -217,15 +263,39 @@ class ForkliftNode(Node):
                             2: "encoder sin avance durante 0.5 s",
                             3: "encoder retrocedió durante el movimiento",
                             4: "falla de protección de movimiento",
+                            11: "bitstream anterior detuvo el cero por cuentas; carga ZERO_BY_SWITCH",
+                            12: "búsqueda del cero agotó 90 s",
                         }.get(event.fault_code, f"motivo desconocido ({event.fault_code})")
                         self.fail(f"Falla FPGA: {reason}; meta={self.requested_mm} mm, "
                                   f"objetivo={event.goal}, encoder={self.latest_relative}")
                         return
-                    if event.mode == "R" and event.fault_code in (5, 6):
+                    if event.mode == "R" and event.fault_code in (2, 5, 6, 7, 8, 9, 10):
+                        if event.fault_code in (7, 8, 9, 10) and self.expected_goal == 0:
+                            try:
+                                self.link.send(simple("X"))
+                            except Exception as exc:
+                                self.fail(f"No se pudo detener el cero tras perder D3/D5: {exc}")
+                                return
+                            self.expected_goal = self.requested_mm = self.goal_sent_at = None
+                            self.goal_acknowledged = False
+                            self.startup_home_requested = False
+                            self.stopped_since = None
+                            self.publish_state("WAIT_SWITCH_DATA: cero detenido; faltó D3/D5 reciente")
+                            return
+                        if event.fault_code in (8, 10) and self.expected_goal is None:
+                            self.publish_state("WAIT_SWITCH_DATA: lectura D3/D5 interrumpida")
+                            continue
                         if self.last_recoverable_code != event.fault_code:
                             self.last_recoverable_code = event.fault_code
-                            kind = ("La meta no convergió" if event.fault_code == 5 else
-                                    "No se pudo mantener la altura")
+                            kind = {
+                                2: "Encoder sin avance durante 0.5 s",
+                                5: "La meta no convergió",
+                                6: "No se pudo mantener la altura",
+                                7: "Contacto de D3 perdido",
+                                8: "Lectura de D3 perdida",
+                                9: "Contacto de D5 perdido",
+                                10: "Lectura de D5 perdida",
+                            }[event.fault_code]
                             error = (abs(self.latest_relative - event.goal)
                                      if self.latest_relative is not None else "sin lectura")
                             self.goal_not_reached(
@@ -237,6 +307,8 @@ class ForkliftNode(Node):
                         return
                     if event.fault_code == 0:
                         self.last_recoverable_code = 0
+                        if self.expected_goal is None and self.startup_homed:
+                            self.recoverable_reason = None
                     if self.ready_once and event.mode != "R":
                         self.fail(f"La FPGA salió de R (modo {event.mode}); revisa UART, latido y alimentación")
                         return
@@ -247,7 +319,7 @@ class ForkliftNode(Node):
                         if event.span != self.calibration.signed_span_counts:
                             self.fail("La FPGA no confirmó el recorrido del JSON")
                             return
-                        self.publish_state("CONFIGURED: cargando B guardada")
+                        self.publish_state("CONFIGURED: preparando cero físico")
                     elif event.mode == "R":
                         if event.span != self.calibration.signed_span_counts:
                             self.fail("El recorrido de FPGA no coincide con el JSON")
@@ -262,7 +334,13 @@ class ForkliftNode(Node):
                             self.drift_since = None
                             self.publish_state("CORRECTING")
                         if self.goal_sent_at is not None and event.goal == self.expected_goal:
-                            self.goal_acknowledged = True
+                            if self.expected_goal != 0 or event.busy or completed_zero_at_switch(
+                                    now, self.goal_sent_at, self.latest_raw_at,
+                                    self.latest_relative_at, self.latest_relative,
+                                    self.bottom_d3_at, self.bottom_d3_pressed,
+                                    self.bottom_d5_at, self.bottom_d5_pressed,
+                                    event.moving, event.busy):
+                                self.goal_acknowledged = True
                         if self.expected_goal is not None and event.goal != self.expected_goal:
                             self.publish_state("GOAL_PENDING")
                         elif event.moving:
@@ -285,19 +363,49 @@ class ForkliftNode(Node):
                                 self.publish_state("WAIT_POSITION")
                             else:
                                 error_counts = abs(self.latest_relative - self.expected_goal)
-                                if error_counts <= self.arrival_tolerance_counts:
+                                # G0 termina en el switch físico. La cuenta
+                                # relativa puede conservar un desfase respecto
+                                # al cero viejo de la FPGA y no decide la altura.
+                                if (self.expected_goal == 0 or
+                                        error_counts <= self.arrival_tolerance_counts):
                                     if self.expected_goal == 0:
-                                        if (self.latest_raw is None or
-                                                abs(self.latest_raw - self.calibration.session_bottom_counts)
-                                                > self.arrival_tolerance_counts):
-                                            self.fail("Llegada a B fuera de la ventana del ancla")
+                                        if now - self.goal_sent_at < 0.8:
+                                            self.publish_state("SETTLING")
                                             return
-                                        self.calibration = self.link.set_operational_bottom(self.latest_raw)
-                                    self.arrived_goal = self.expected_goal
+                                        if (self.latest_raw is None or
+                                                self.latest_raw_at < self.goal_sent_at or
+                                                now - self.latest_raw_at > 0.5):
+                                            self.fail("Sin posición absoluta reciente al llegar al switch")
+                                            return
+                                        switch_confirmed = (self.bottom_d3_pressed is not None and
+                                                            self.bottom_d5_pressed is not None and
+                                                            self.bottom_d3_at >= self.goal_sent_at and
+                                                            self.bottom_d5_at >= self.goal_sent_at and
+                                                            now - self.bottom_d3_at <= SWITCH_TELEMETRY_MAX_AGE and
+                                                            now - self.bottom_d5_at <= SWITCH_TELEMETRY_MAX_AGE and
+                                                            (self.bottom_d3_pressed or self.bottom_d5_pressed))
+                                        if not switch_confirmed:
+                                            if now - self.stopped_since > 2.0:
+                                                self.goal_not_reached("Meta 0 detenida sin contacto inferior reciente")
+                                            else:
+                                                self.publish_state("WAIT_BOTTOM_SWITCH")
+                                            return
+                                        self.calibration = self.link.set_homed_bottom(
+                                            self.latest_raw, self.latest_relative)
+                                        initial_home_complete = not self.startup_homed
+                                        if initial_home_complete:
+                                            self.startup_homed = True
+                                            self.get_logger().info(
+                                                f"Cero físico confirmado en D3/D5: B={self.latest_raw} cuentas")
+                                    else:
+                                        initial_home_complete = False
+                                    self.arrived_goal = None if initial_home_complete else self.expected_goal
+                                    if initial_home_complete:
+                                        self.expected_goal = None
                                     self.goal_sent_at = None
                                     self.stopped_since = None
                                     self.drift_since = None
-                                    self.publish_state("ARRIVED")
+                                    self.publish_state("READY_STOPPED" if initial_home_complete else "ARRIVED")
                                 else:
                                     self.goal_not_reached(
                                         "Motor detenido fuera de la tolerancia de llegada: "
@@ -324,28 +432,22 @@ class ForkliftNode(Node):
                         else:
                             if self.recoverable_reason is not None:
                                 self.publish_state("GOAL_NOT_REACHED: " + self.recoverable_reason)
+                            elif not self.startup_homed:
+                                self.publish_state("READY_STOPPED")
                             else:
                                 self.publish_state("READY_STOPPED")
+            if faulted:
+                return
             if (self.mode == "C" and self.latest_raw is not None and
                     now - self.latest_raw_at <= 0.5 and now - self.startup_time >= 0.75 and
                     (self.reference_sent_at is None or now - self.reference_sent_at >= 1.0)):
-                direction = 1 if self.calibration.signed_span_counts > 0 else -1
-                relative = direction * (self.latest_raw - self.calibration.session_bottom_counts)
-                if not -self.arrival_tolerance_counts <= relative <= abs(self.calibration.signed_span_counts) + self.arrival_tolerance_counts:
-                    self.fail(
-                        f"Posición actual {self.latest_raw} cuentas, B anclada "
-                        f"{self.calibration.session_bottom_counts}: altura relativa "
-                        f"{self.calibration.counts_to_mm(relative):.2f} mm fuera de B/T. "
-                        "Usa calibrar para volver dentro del recorrido; "
-                        "recalibra sólo si la referencia física cambió.")
-                    return
-                self.link.send(signed_frame("A", self.calibration.session_bottom_counts))
+                self.link.send(simple("Z"))
                 self.reference_sent_at = now
             if not self.ready_once and now - self.startup_time > 5.0:
-                self.fail("La FPGA no confirmó la configuración o la B absoluta")
+                self.fail("La FPGA no confirmó la configuración o la referencia temporal")
                 return
             if (self.goal_sent_at is not None and not self.goal_acknowledged and
-                    now - self.goal_sent_at > 1.0):
+                    now - self.goal_sent_at > (2.5 if self.expected_goal == 0 else 1.0)):
                 self.fail("La FPGA no confirmó la meta")
                 return
             if self.last_status and now - self.last_status > 1.0:

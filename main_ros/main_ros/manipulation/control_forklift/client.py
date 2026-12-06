@@ -8,7 +8,7 @@ import socket
 
 from .calibration import Calibration
 from .controller import default_socket
-from .protocol import IRReading, Position, Session, Status
+from .protocol import BottomSwitch, BottomSwitchD5, IRReading, Position, Session, Status
 
 
 class ControllerClient:
@@ -44,7 +44,7 @@ class ControllerClient:
     def send(self, frame: bytes) -> None:
         self._call("send", frame=frame.hex())
 
-    def poll(self) -> list[Position | Status | Session | IRReading]:
+    def poll(self) -> list[Position | Status | Session | IRReading | BottomSwitch | BottomSwitchD5]:
         result = self._call("poll", after=self.sequence)
         self.sequence = result["sequence"]
         events = []
@@ -62,6 +62,10 @@ class ControllerClient:
                 events.append(IRReading(item["fresh"], item["status"],
                                         item["distance_mm"], item["adc"],
                                         item.get("sensor", 1)))
+            elif item["type"] == "bottom_switch":
+                events.append(BottomSwitch(item["fresh"], item["pressed"]))
+            elif item["type"] == "bottom_switch_d5":
+                events.append(BottomSwitchD5(item["fresh"], item["pressed"]))
         return events
 
     def save_calibration(self, calibration: Calibration) -> Calibration:
@@ -70,6 +74,10 @@ class ControllerClient:
 
     def set_operational_bottom(self, raw: int) -> Calibration:
         self._call("set_operational_bottom", raw=raw)
+        return self.get_calibration()
+
+    def set_homed_bottom(self, raw: int, relative: int) -> Calibration:
+        self._call("set_homed_bottom", raw=raw, relative=relative)
         return self.get_calibration()
 
     def get_calibration(self) -> Calibration | None:

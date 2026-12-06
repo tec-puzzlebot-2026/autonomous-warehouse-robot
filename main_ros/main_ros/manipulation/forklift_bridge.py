@@ -13,10 +13,10 @@ supervised Pick & Back per process (camera + LiDAR/IR, align, insert the forks, 
 back out to the start pose), on top of `forklift_operate` (the real Tang board) or
 `sim_forklift` (Isaac). This bridge:
 
-  PickBox     starts `forklift_pick_back --level floor|first --execute` for the goal,
+  PickBox     starts `forklift_pick_back --level floor|first|measured --execute` for the goal,
               relays its drive commands to the base, reports its phases as feedback,
               and answers success on "Done", failure on "Error: <reason>".
-              Level 2 (the 200 mm shelf) has no automatic pick yet: it fails cleanly.
+              The camera-case trial sends direct fork goals of 0, 21 or 60 mm.
   SetDownBox  the teammate's tested deposit (SimForklift check_physics: pick, carry,
               deposit): lower the forks to the bottom (set_down_height_mm, 0), wait
               for ARRIVED, then let the box settle on its runners (set_down_settle_s)
@@ -39,6 +39,7 @@ Parameters:
 # Author: Raymundo Gomez
 
 import json
+import math
 import os
 import signal
 import subprocess
@@ -53,8 +54,10 @@ from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
 from std_msgs.msg import Float64, String
 from warehouse_msgs.action import PickBox, SetDownBox
+from main_ros.manipulation.real_pick_trial_core import valid_trial_goal_support
 
-LEVELS = {PickBox.Goal.LEVEL_FLOOR: 'floor', PickBox.Goal.LEVEL_1: 'first'}
+LEVELS = {PickBox.Goal.LEVEL_FLOOR: 'floor', PickBox.Goal.LEVEL_1: 'first',
+          PickBox.Goal.LEVEL_MEASURED: 'measured'}
 
 
 def config_path(name):
@@ -151,8 +154,40 @@ class ForkliftBridge(Node):
                              'level yet (floor and the 20 mm shelf only)')
             self.get_logger().warn(f'PickBox {g.box_id}: ' + result.reason)
             return result
+        expected_forward = None
+        expected_support = None
+        if level == 'measured':
+            expected_support = float(g.support_height_mm)
+            if (self.pick_cfg.get('face_source') != 'classical' or
+                    not math.isfinite(expected_support) or
+                    not 0 <= expected_support <= self.pick_cfg['lift_max_height_mm']):
+                goal_handle.succeed()
+                result.success = False
+                result.reason = 'altura de apoyo medida inválida o cámara clásica no configurada'
+                return result
+            case_heights = self.pick_cfg.get('camera_case_heights_mm')
+            valid_goal = (expected_support in case_heights.values() if case_heights is not None
+                          else valid_trial_goal_support(expected_support,
+                                                        self.pick_cfg['first_level_mm']))
+            if g.box_id == 'real_pick_trial' and not valid_goal:
+                goal_handle.succeed()
+                result.success = False
+                result.reason = ('la prueba sólo admite horquillas a 0, 21 o 60 mm'
+                                 if case_heights is not None else
+                                 'la prueba sólo admite apoyos fijos de 0, 20 o 50 mm')
+                return result
+        if (g.box_id == 'real_pick_trial' and level == 'floor') or level == 'measured':
+            expected_forward = float(g.distance)
+            if (not math.isfinite(expected_forward) or
+                    not self.pick_cfg['min_pick_distance_m'] <= expected_forward <=
+                    self.pick_cfg['max_pick_distance_m']):
+                goal_handle.succeed()
+                result.success = False
+                result.reason = 'distancia guardada fuera de la ventana de toma'
+                return result
         with self.lock:
-            ok, reason, canceled = self.run_pick(goal_handle, g.box_id, level)
+            ok, reason, canceled = self.run_pick(goal_handle, g.box_id, level,
+                                                 expected_forward, expected_support)
         if canceled:
             goal_handle.canceled()
             result.success, result.reason = False, 'canceled'
@@ -162,11 +197,16 @@ class ForkliftBridge(Node):
         self.get_logger().info(f'PickBox {g.box_id}: ' + ('done' if ok else 'FAILED: ' + reason))
         return result
 
-    def run_pick(self, goal_handle, box_id, level):
+    def run_pick(self, goal_handle, box_id, level, expected_forward=None,
+                 expected_support=None):
         self.status.update(phase='starting pick_back', result=None)
         cmd = ['ros2', 'run', 'main_ros', 'forklift_pick_back', '--config', self.cfg_file,
-               '--level', level, '--execute', '--ros-args',
-               '-p', f'use_sim_time:={"true" if self.sim_time else "false"}']
+               '--level', level, '--execute']
+        if expected_forward is not None:
+            cmd += ['--expected-forward-m', f'{expected_forward:.6f}']
+        if expected_support is not None:
+            cmd += ['--support-height-mm', f'{expected_support:.3f}']
+        cmd += ['--ros-args', '-p', f'use_sim_time:={"true" if self.sim_time else "false"}']
         self.get_logger().info(f'PickBox {box_id}: level {level}: ' + ' '.join(cmd))
         proc = subprocess.Popen(cmd, start_new_session=True)
         self.relaying = True

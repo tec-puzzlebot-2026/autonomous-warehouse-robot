@@ -5,6 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+# Una trama válida de cada contacto sigue siendo necesaria para que la Tang
+# habilite el motor. La Jetson permite variación en el intervalo de recepción.
+SWITCH_TELEMETRY_MAX_AGE = 0.8
+
+
 def checksum(body: bytes) -> int:
     result = 0
     for value in body:
@@ -72,6 +77,33 @@ class IRReading:
     sensor: int = 1
 
 
+@dataclass(frozen=True)
+class BottomSwitch:
+    fresh: bool
+    pressed: bool | None
+
+
+@dataclass(frozen=True)
+class BottomSwitchD5:
+    fresh: bool
+    pressed: bool | None
+
+
+def completed_zero_at_switch(now: float, sent_at: float, raw_at: float,
+                             relative_at: float, relative: int | None,
+                             d3_at: float, d3_pressed: bool | None,
+                             d5_at: float, d5_pressed: bool | None,
+                             moving: bool, busy: bool) -> bool:
+    """Confirm a fast G0 that finished between two UART status frames."""
+    return (not moving and not busy and relative is not None and
+            raw_at >= sent_at and relative_at >= sent_at and
+            d3_at >= sent_at and d5_at >= sent_at and
+            now-raw_at <= .5 and now-relative_at <= .5 and
+            now-d3_at <= SWITCH_TELEMETRY_MAX_AGE and
+            now-d5_at <= SWITCH_TELEMETRY_MAX_AGE and
+            (d3_pressed is True or d5_pressed is True))
+
+
 def _signed32(value: int) -> int:
     return value - 2**32 if value & 0x80000000 else value
 
@@ -85,8 +117,8 @@ class Parser:
         self._buffer = bytearray()
         self._raw: int | None = None
 
-    def feed(self, data: bytes) -> list[Status | Position | Session | IRReading]:
-        events: list[Status | Position | Session | IRReading] = []
+    def feed(self, data: bytes) -> list[Status | Position | Session | IRReading | BottomSwitch | BottomSwitchD5]:
+        events: list[Status | Position | Session | IRReading | BottomSwitch | BottomSwitchD5] = []
         for value in data:
             if value == 10:
                 line = bytes(self._buffer)
@@ -99,6 +131,12 @@ class Parser:
                         events.append(Position(self._raw, _signed32(int(line[1:], 16))))
                     elif len(line) == 9 and line[:1] == b"$" and _upper_hex(line[1:]):
                         events.append(Session(int(line[1:], 16)))
+                    elif len(line) == 2 and line[:1] == b"=" and line[1:2] in (b"0", b"1", b"F"):
+                        events.append(BottomSwitch(line[1:2] != b"F",
+                                                   None if line[1:2] == b"F" else line[1:2] == b"1"))
+                    elif len(line) == 2 and line[:1] == b">" and line[1:2] in (b"0", b"1", b"F"):
+                        events.append(BottomSwitchD5(line[1:2] != b"F",
+                                                     None if line[1:2] == b"F" else line[1:2] == b"1"))
                     elif (len(line) == 10 and line[:1] in (b"?", b"&") and
                           line[1:2] in (b"0", b"1", b"2", b"3", b"4", b"5", b"6", b"F") and
                           _upper_hex(line[2:])):

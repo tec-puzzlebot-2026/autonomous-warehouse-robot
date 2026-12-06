@@ -30,33 +30,50 @@ from sensor_msgs.msg import CameraInfo, Image, LaserScan
 from std_msgs.msg import Float64, String
 from std_srvs.srv import Trigger
 
+from main_ros.manipulation.real_pick_trial_core import (choose_level, floor_support_valid,
+                                                        verified_insert_level_mm,
+                                                        verified_trial_support)
+
+from .classical_face import measure_classical_distance, measure_classical_face
 from .pick_geometry import (PickConfig, find_box, front_obstacle, image_to_bgr,
                             pose_matrix, rear_clearance, scan_points, stamp_seconds,
                             target_from_box, yaw)
 
 
+def lidar_required(phase, cfg):
+    """Require a scan only when this configuration explicitly uses LiDAR."""
+    return (cfg.require_lidar_for_forward or cfg.carry_sensor == 'lidar' or
+            (getattr(cfg, 'require_lidar_for_reverse', True) and
+             phase in ('regresando', 'estabilizando')))
 
-# Unsticking. In Isaac Sim the base sometimes stops at low speed although nothing
+# Unsticking, used only where the configuration asks for it (unstick_kicks: the
+# simulation). In Isaac Sim the base sometimes stops at low speed although nothing
 # touches it (the wheels or the caster lose grip and stall). When the base is
 # commanded but has not moved for STALL_S, a short push at KICK_SPEED_MPS is sent
 # in the same direction; from the third push on, with a small alternating turn
 # that frees a caster. After MAX_KICKS pushes without moving, the pick aborts.
+# The real robot never pushes: there a stall means something holds it.
 STALL_S = 1.0
 KICK_S = 0.35
 KICK_SPEED_MPS = 0.12
 KICK_TURN_RADPS = 0.15
 MAX_KICKS = 6
 
+
 class PhysicalPickBack(Node):
     def __init__(self, cfg: PickConfig, level_mm: float, execute: bool, *, ros_args=None,
-                 transform_provider=None, wait_for_ready=False, completion_check=None):
+                 transform_provider=None, wait_for_ready=False, completion_check=None,
+                 expected_forward_m=None, expected_support_mm=None):
         if wait_for_ready and not execute:
             raise ValueError("--wait-for-ready requiere --execute")
         super().__init__("pick_back_real", cli_args=ros_args)
         self.cfg, self.level_mm, self.execute = cfg, level_mm, execute
+        self.expected_forward_m = expected_forward_m
+        self.expected_support_mm = expected_support_mm
         self.completion_check = completion_check
         self.insert_height_mm = cfg.insert_height_mm(level_mm)
-        self.transport_height_mm = self.insert_height_mm + cfg.lift_travel_mm
+        self.transport_height_mm = (self.insert_height_mm +
+                                    cfg.lift_travel_for_height_mm(self.insert_height_mm))
         self.drive = self.lift = self.stop_client = None
         self.stop_future = None
         self.stop_sent_at = 0.
@@ -77,6 +94,7 @@ class PhysicalPickBack(Node):
         self.last_image_stamp = -1.
         self.start_at = self.phase_started = self._now()
         self.last_notice = 0.
+        self.last_status_emit = 0.
         self.phase, self.detail = "observando", "esperando sensores"
         self.origin = None
         self.target_forward = self.target_lateral = None
@@ -93,6 +111,7 @@ class PhysicalPickBack(Node):
         self.settle_started = None
         self.retreat_start = None
         self.stall_since, self.kick_until, self.kicks = None, 0., 0
+        self.back_still_since, self.stall_warned = None, False
         self.carry_reference_mm = None
         self.carry_reference_backed = 0.
         self.carry_hits = self.static_hits = 0
@@ -111,8 +130,16 @@ class PhysicalPickBack(Node):
             (Float64, "forklift/ir2_distance_mm", "ir2", False),
             (String, "forklift/ir2_state", "ir2_state", False),
         ):
+            if key == 'scan' and not (cfg.require_lidar_for_forward or
+                                      cfg.require_lidar_for_reverse or cfg.carry_sensor == 'lidar'):
+                continue
+            if key.startswith('ir') and cfg.camera_case_heights_mm is not None:
+                continue
             self.create_subscription(kind, topic, lambda msg, name=key: self.receive(name, msg),
                                      qos_profile_sensor_data if sensor else 10)
+        if cfg.camera_case_heights_mm is not None:
+            self.create_subscription(String, '/forklift/support_case',
+                                     lambda msg: self.receive('support_case', msg), 10)
         if wait_for_ready:
             self.create_subscription(String, "pick_back_real/command", self.on_command, 10)
             self.announce("esperando_ready", "esperando Ready Pick Up")
@@ -153,18 +180,34 @@ class PhysicalPickBack(Node):
         self.phase, self.detail = phase, detail
         self.phase_started, self.settle_started = self._now(), None
         self.stall_since, self.kick_until, self.kicks = None, 0., 0
-        payload = {"estado": phase, "detalle": detail, "nivel_mm": self.level_mm,
-                   "avance_m": round(self.travel, 4), "carga_confirmada": self.load_confirmed,
-                   "ejecucion": self.execute}
-        if failed_phase is not None:
-            payload["fase_fallo"] = failed_phase
-        self.status.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+        self.publish_status(failed_phase)
         if self.drive is not None:
             if phase == "completado":
                 self.result.publish(String(data="Done"))
             elif phase == "abortado":
                 self.result.publish(String(data=f"Error: {detail}"))
         self.get_logger().info(f"{phase}: {detail}")
+
+    def publish_status(self, failed_phase=None):
+        payload = {"estado": self.phase, "detalle": self.detail, "nivel_mm": self.level_mm,
+                   "avance_m": round(self.travel, 4), "carga_confirmada": self.load_confirmed,
+                   "ejecucion": self.execute}
+        if failed_phase is not None:
+            payload["fase_fallo"] = failed_phase
+        self.status.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+
+    def missing_input(self, key, label, age, stamped=False):
+        msg = self.samples.get(key)
+        if msg is None:
+            return f"{label}: sin mensajes"
+        elapsed = self._now() - self.arrivals[key]
+        if elapsed > age:
+            return f"{label}: último hace {elapsed:.1f}s"
+        if stamped:
+            stamp = stamp_seconds(msg.header.stamp)
+            stamp_age = self.get_clock().now().nanoseconds*1e-9 - stamp
+            return f"{label}: sello desfasado {stamp_age:+.1f}s"
+        return f"{label}: sin dato vigente"
 
     def fresh(self, key, age, stamped=False):
         msg = self.samples.get(key)
@@ -203,10 +246,13 @@ class PhysicalPickBack(Node):
             self.drive.publish(msg)
 
     def drive_unstuck(self, linear, angular, speed, room):
-        """drive_command for the insertion and the retreat, with unsticking: when the
-        base is commanded but stands still, short pushes free it (see STALL_S).
-        `room` is how far it may still go in this direction (m), so a push never
-        overshoots. Returns False after an abort."""
+        """drive_command for the insertion and the retreat. With unstick_kicks (the
+        simulation), short pushes free a base that is commanded but stands still (see
+        STALL_S); `room` is how far it may still go in this direction (m), so a push
+        never overshoots. Without it, the plain command. Returns False after an abort."""
+        if not self.cfg.unstick_kicks:
+            self.drive_command(linear, angular)
+            return True
         now = self._now()
         if abs(speed) > .005:
             self.stall_since, self.kick_until = None, 0.
@@ -308,6 +354,13 @@ class PhysicalPickBack(Node):
         return distance.data if math.isfinite(distance.data) and 120 <= distance.data <= 800 else None
 
     def observe(self, odom, points):
+        if self.cfg.camera_case_heights_mm is not None:
+            case = self.fresh('support_case', 2.5)
+            expected_case = self.cfg.case_for_height_mm(self.level_mm)
+            if case is None or case.data.strip() != expected_case:
+                self.detail = f'esperando caso visual {expected_case or "válido"}'
+                self.observations.clear()
+                return
         image, info = self.fresh("image", .8, True), self.fresh("camera_info", 10.)
         if image is None or info is None:
             self.detail = "esperando RGB y camera_info"
@@ -331,64 +384,150 @@ class PhysicalPickBack(Node):
                 return
             forward = self.cfg.ir1_forward_offset_m+ir_mm/1000.
         frame = image_to_bgr(image)
-        if any(info.d):
+        rectified = self.cfg.image_topic.endswith("/image_rect")
+        if not rectified and any(info.d):
             frame = cv2.undistort(frame, np.asarray(info.k, float).reshape(3, 3), np.asarray(info.d, float))
-        box = find_box(frame, self.cfg)
-        if self.debug.get_subscription_count():
-            annotated = frame.copy()
-            if box is not None:
-                x1, y1, x2, y2 = box
-                cv2.rectangle(annotated, (x1, y1), (x2-1, y2-1), (0, 255, 0), 2)
-            self.debug.publish(Image(header=image.header, width=image.width, height=image.height,
-                                     encoding="bgr8", step=image.width*3, data=annotated.tobytes()))
-        if box is None:
-            self.detail = "RGB sin caja E80 o detección ambigua; ajusta HSV"
-            self.observations.clear()
-            return
+        bottom_z_mm = None
         try:
             camera = self.fixed_tf(image.header.frame_id, image.header.stamp)
-            lateral, width, forward = target_from_box(box, frame.shape, camera,
-                                             (info.k[0], info.k[4], info.k[2], info.k[5]),
-                                             forward, self.cfg)
-        except ValueError as exc:
+            if self.cfg.face_source == "classical":
+                intrinsic = ((info.p[0], info.p[5], info.p[2], info.p[6]) if rectified else
+                             (info.k[0], info.k[4], info.k[2], info.k[5]))
+                if self.cfg.camera_case_heights_mm is not None:
+                    measured, edges = measure_classical_distance(
+                        frame, intrinsic, camera, self.cfg)
+                else:
+                    measured, edges = measure_classical_face(
+                        frame, intrinsic, camera, self.cfg,
+                        require_feet=(self.expected_support_mm is not None or
+                                      self.expected_forward_m is None))
+                lateral, width, forward = measured.lateral_m, measured.width_m, measured.forward_m
+                if self.expected_forward_m is not None:
+                    if abs(forward - self.expected_forward_m) > .015:
+                        self.observations.clear()
+                        raise ValueError('la cara de la caja cambió desde la lectura guardada')
+                    bottom_z_mm = (measured.support_z_mm if self.expected_support_mm is not None and
+                                   self.cfg.camera_case_heights_mm is None
+                                   else self.cfg.floor_level_mm)
+                else:
+                    bottom_z_mm = measured.support_z_mm
+                box = (edges.left, edges.top, edges.right, edges.bottom)
+            else:
+                box = find_box(frame, self.cfg)
+                if box is None:
+                    raise ValueError("RGB sin caja E80 o detección ambigua; ajusta HSV")
+                lateral, width, forward = target_from_box(box, frame.shape, camera,
+                                                 (info.k[0], info.k[4], info.k[2], info.k[5]),
+                                                 forward, self.cfg)
+        except (ValueError, cv2.error) as exc:
             self.detail = str(exc)
-            self.observations.clear()
+            if self.cfg.face_source != 'classical':
+                self.observations.clear()
             return
+        if self.debug.get_subscription_count():
+            annotated = frame.copy()
+            x1, y1, x2, y2 = map(int, box)
+            cv2.rectangle(annotated, (x1, y1), (x2-1, y2-1), (0, 255, 0), 2)
+            self.debug.publish(Image(header=image.header, width=image.width, height=image.height,
+                                     encoding="bgr8", step=image.width*3, data=annotated.tobytes()))
         if not self.cfg.min_pick_distance_m <= forward <= self.cfg.max_pick_distance_m:
             self.detail = f"distancia {forward:.3f} m fuera de ventana de toma"
             self.observations.clear()
             return
-        if front_obstacle(points, forward, self.cfg):
+        if abs(lateral) > self.cfg.max_lateral_error_m:
+            self.detail = f"caja desalineada {1000*lateral:+.0f} mm"
+            self.observations.clear()
+            return
+        if self.cfg.require_lidar_for_forward and front_obstacle(points, forward, self.cfg):
             self.detail = "LiDAR detecta obstáculo antes de la caja"
             self.observations.clear()
             return
+        if (self.cfg.camera_case_heights_mm is None and self.expected_forward_m is not None
+                and self.expected_support_mm is not None):
+            try:
+                verified_trial_support(bottom_z_mm, measured.support_visual,
+                                       self.expected_support_mm, self.cfg.first_level_mm)
+            except ValueError as exc:
+                self.detail = str(exc)
+                self.observations.clear()
+                return
         now = self._now()
-        self.observations.append((now, forward, lateral))
-        while self.observations and now-self.observations[0][0] > self.cfg.observation_seconds:
+        self.observations.append((now, forward, lateral, bottom_z_mm))
+        observation_window = (max(8.0, self.cfg.observation_seconds)
+                              if self.cfg.face_source == 'classical' else self.cfg.observation_seconds)
+        while self.observations and now-self.observations[0][0] > observation_window:
             self.observations.popleft()
-        if len(self.observations) < 8 or now-self.observations[0][0] < .9*self.cfg.observation_seconds:
+        if self.cfg.face_source == 'classical' and len(self.observations) < 5:
+            self.detail = f'confirmando {len(self.observations)}/5 lecturas visuales válidas'
+            return
+        if (self.cfg.face_source != 'classical' and
+                (len(self.observations) < 8 or
+                 now-self.observations[0][0] < .9*self.cfg.observation_seconds)):
             self.detail = f"confirmando caja con {len(self.observations)} imágenes"
             return
         faces = np.array([row[1] for row in self.observations])
         laterals = np.array([row[2] for row in self.observations])
         if np.ptp(faces) > self.cfg.observation_spread_m or np.ptp(laterals) > .018:
             self.detail = "posición RGB/IR varía demasiado"
+            if self.cfg.face_source == 'classical':
+                self.observations.clear()
+                self.observations.append((now, forward, lateral, bottom_z_mm))
             return
         self.target_forward, self.target_lateral = float(np.median(faces)), float(np.median(laterals))
+        if self.cfg.face_source == "classical" and self.cfg.camera_case_heights_mm is None:
+            bottoms = np.array([row[3] for row in self.observations])
+            if np.ptp(bottoms) > 8:
+                self.detail = "altura de la base visual varía demasiado"
+                self.observations.clear()
+                self.observations.append((now, forward, lateral, bottom_z_mm))
+                return
+            measured_bottom = float(np.median(bottoms))
+            if self.expected_support_mm is not None:
+                try:
+                    if self.expected_forward_m is not None:
+                        insert_level = verified_trial_support(
+                            measured_bottom, measured.support_visual,
+                            self.expected_support_mm, self.cfg.first_level_mm)
+                    else:
+                        insert_level = verified_insert_level_mm(
+                            measured_bottom, self.expected_support_mm, self.cfg.floor_level_mm)
+                except ValueError as exc:
+                    self.detail = str(exc)
+                    self.observations.clear()
+                    return
+            else:
+                level = ("floor" if floor_support_valid(measured_bottom) else
+                         "first" if choose_level(measured_bottom, 0., self.cfg.first_level_mm) == "first"
+                         else None)
+                expected = ("floor" if self.level_mm == self.cfg.floor_level_mm else "first")
+                if level != expected:
+                    self.detail = f"apoyo del pallet {measured_bottom:.1f} mm no corresponde a {expected}"
+                    return
+                insert_level = self.cfg.floor_level_mm if level == "floor" else measured_bottom
+            self.insert_height_mm = self.cfg.insert_height_mm(insert_level)
+            self.transport_height_mm = (self.insert_height_mm +
+                                        self.cfg.lift_travel_for_height_mm(self.insert_height_mm))
+        elif self.cfg.camera_case_heights_mm is not None:
+            self.insert_height_mm = self.cfg.insert_height_mm(self.level_mm)
+            self.transport_height_mm = (self.insert_height_mm +
+                                        self.cfg.lift_travel_for_height_mm(self.insert_height_mm))
         insert_travel = self.target_forward-self.cfg.fork_reach_m+self.cfg.insertion_depth_m
         if not .12 <= insert_travel <= .30:
             self.detail = f"recorrido de inserción {insert_travel:.3f} m fuera de 0.12–0.30 m"
             self.observations.clear()
             return
-        ir2_state, ir2 = self.fresh("ir2_state", .65), self.fresh("ir2", .65)
-        ir2_note = "IR2 sin lectura OK"
-        if ir2_state is not None and ir2 is not None and ir2_state.data == "OK":
-            difference = self.cfg.ir1_forward_offset_m+ir2.data/1000.-self.target_forward
-            ir2_note = f"IR2 difiere {1000*difference:+.0f} mm"
+        ir2_note = ''
+        if self.cfg.camera_case_heights_mm is None:
+            ir2_state, ir2 = self.fresh("ir2_state", .65), self.fresh("ir2", .65)
+            ir2_note = "IR2 sin lectura OK"
+            if ir2_state is not None and ir2 is not None and ir2_state.data == "OK":
+                difference = self.cfg.ir1_forward_offset_m+ir2.data/1000.-self.target_forward
+                ir2_note = f"IR2 difiere {1000*difference:+.0f} mm"
         self.origin = (odom.pose.pose.position.x, odom.pose.pose.position.y,
                        yaw(odom.pose.pose.orientation))
         detail = (f"caja {self.target_forward:.3f} m; lateral {1000*self.target_lateral:+.0f} mm; "
-                  f"ancho RGB {1000*width:.0f} mm; {ir2_note}")
+                  f"ancho RGB {1000*width:.0f} mm; inserción elevador {self.insert_height_mm:.1f} mm; "
+                  f"sube +{self.transport_height_mm-self.insert_height_mm:.1f} mm; {ir2_note}")
         if not self.execute:
             self.announce("diagnostico", detail)
             return
@@ -494,6 +633,9 @@ class PhysicalPickBack(Node):
         if self.phase == "observando" and self._now()-self.last_notice > 4:
             self.last_notice = self._now()
             self.get_logger().info("observando: " + self.detail)
+        if self.phase == "observando" and self._now()-self.last_status_emit > 1:
+            self.last_status_emit = self._now()
+            self.publish_status()
 
     def update(self):
         now = self._now()
@@ -515,13 +657,24 @@ class PhysicalPickBack(Node):
                     self.detail = "esperando base, operar y servicio forklift/stop"
                 return
             self.controls_ready = True
-        odom, scan = self.fresh("odom", .6, True), self.fresh("scan", .6, True)
+        need_lidar = lidar_required(self.phase, self.cfg)
+        odom = self.fresh("odom", .6, True)
+        scan = self.fresh("scan", .6, True) if need_lidar else None
         height, state = self.fresh("height", .8), self.fresh("lift_state", .8)
-        if any(x is None for x in (odom, scan, height, state)):
+        if any(x is None for x in (odom, height, state)) or (need_lidar and scan is None):
+            missing = [self.missing_input(key, label, age, stamped)
+                       for key, label, age, stamped, value in (
+                           ("odom", "odometría", .6, True, odom),
+                           ("height", "altura", .8, False, height),
+                           ("lift_state", "estado elevador", .8, False, state))
+                       if value is None]
+            if need_lidar and scan is None:
+                missing.append(self.missing_input("scan", "LiDAR", .6, True))
+            detail = "; ".join(missing)
             if self.phase != "observando":
-                self.abort("odometría, LiDAR o elevador sin datos vigentes")
+                self.abort(detail)
             else:
-                self.detail = "esperando odometría, LiDAR, altura y estado del elevador"
+                self.detail = detail
             return
         if not math.isfinite(height.data):
             raise ValueError("Altura del elevador no finita")
@@ -533,26 +686,28 @@ class PhysicalPickBack(Node):
             return
         if odom.child_frame_id != self.cfg.base_frame:
             raise ValueError(f"odometría child_frame_id={odom.child_frame_id}; esperado {self.cfg.base_frame}")
-        try:
-            laser = self.fixed_tf(scan.header.frame_id)
-        except ValueError as exc:
-            if self.phase == "observando":
-                self.detail = str(exc)
-            else:
-                self.abort(str(exc))
-            return
-        points = scan_points(scan, laser)
-        rear = rear_clearance(scan, laser, self.cfg)
-        if rear is None:
-            if self.phase == "observando":
-                self.detail = "LiDAR sin cobertura trasera válida"
-            else:
-                self.abort("LiDAR sin cobertura trasera válida")
-            return
+        points, rear = np.empty((0, 2)), None
+        if need_lidar:
+            try:
+                laser = self.fixed_tf(scan.header.frame_id)
+            except ValueError as exc:
+                if self.phase == "observando":
+                    self.detail = str(exc)
+                else:
+                    self.abort(str(exc))
+                return
+            points = scan_points(scan, laser)
+            rear = rear_clearance(scan, laser, self.cfg)
+            if rear is None:
+                if self.phase == "observando":
+                    self.detail = "LiDAR sin cobertura trasera válida"
+                else:
+                    self.abort("LiDAR sin cobertura trasera válida")
+                return
         if self.phase == "observando":
             self.observe(odom, points)
             return
-        if self.fresh("image", .8, True) is None:
+        if self.cfg.camera_case_heights_mm is None and self.fresh("image", .8, True) is None:
             self.abort("cámara RGB sin imágenes vigentes")
             return
         forward, lateral, heading, speed = self.odom_metrics(odom)
@@ -577,7 +732,7 @@ class PhysicalPickBack(Node):
                 if ir_mm is None or abs(self.cfg.ir1_forward_offset_m+ir_mm/1000.-expected_face) > .045:
                     self.abort("IR1 no confirma el avance hacia la caja")
                     return
-            if front_obstacle(points, expected_face, self.cfg):
+            if self.cfg.require_lidar_for_forward and front_obstacle(points, expected_face, self.cfg):
                 self.abort("obstáculo frontal antes de la caja")
                 return
             remaining = self.target_forward-self.cfg.fork_reach_m+self.cfg.insertion_depth_m-forward
@@ -600,13 +755,13 @@ class PhysicalPickBack(Node):
             if self.settled(self.lift_arrived() and abs(speed) <= .008, .35):
                 expected_face = self.target_forward - forward
                 if self.cfg.carry_sensor == "none":
-                    # no load sensor (the simulation: its LiDAR does not return the box
-                    # face 10 cm in front of it): the lift reaching its height is all
+                    # The lift reaching its goal permits the odometry return, but
+                    # provides no evidence that the box is on the forks.
                     self.retreat_start = forward
                     self.carry_reference_mm = None
                     self.carry_reference_backed = 0.
-                    self.load_confirmed = True
-                    self.announce("regresando", "elevador estabilizado (sin sensor de carga)")
+                    self.load_confirmed = False
+                    self.announce("regresando", "elevador a meta; regresando con odometría; carga sin verificar")
                     return
                 if self.cfg.carry_sensor == "ir_cover":
                     # the box now sits on the forks, right in front of the IR sensors:
@@ -639,12 +794,26 @@ class PhysicalPickBack(Node):
         elif self.phase == "regresando":
             if forward <= .005:
                 self.drive_command()
-                self.announce("estabilizando", "comprobando pose inicial y carga")
+                detail = ("comprobando pose inicial" if self.cfg.carry_sensor == "none" else
+                          "comprobando pose inicial y carga")
+                self.announce("estabilizando", detail)
                 return
-            if rear <= self.cfg.rear_clearance_m:
+            if self.cfg.require_lidar_for_reverse and rear <= self.cfg.rear_clearance_m:
                 self.abort(f"obstáculo trasero a {rear:.3f} m del borde")
                 return
             self.carry_check(self.retreat_start-forward, scan, points)
+            # commanded backwards but the wheels do not turn: something holds the robot
+            # (in the simulation: the lifted box against the shelf above). Said once,
+            # so the log shows it; the phase limit still ends the pick.
+            if abs(speed) > .005:
+                self.back_still_since = None
+            elif self.back_still_since is None:
+                self.back_still_since = now
+            elif now-self.back_still_since > 2. and not self.stall_warned:
+                self.stall_warned = True
+                self.get_logger().warning(
+                    f"regresando: la base no se mueve ({forward*100:.1f} cm por regresar): "
+                    "algo la detiene, ¿la caja levantada choca con el estante de arriba?")
             if not self.finished:
                 self.drive_unstuck(-min(self.cfg.max_reverse_speed_mps, max(self.cfg.min_reverse_speed_mps, 1.4*forward)),
                                    straight, speed, forward)
@@ -663,13 +832,20 @@ class PhysicalPickBack(Node):
                 else:
                     if self.completion_check is not None:
                         self.completion_check()
-                    self.announce("completado", f"regresó al inicio; carga confirmada por {self.cfg.carry_sensor}")
+                    detail = ("regresó al inicio por odometría; carga no verificada"
+                              if self.cfg.carry_sensor == 'none' else
+                              f"regresó al inicio; carga confirmada por {self.cfg.carry_sensor}")
+                    self.announce("completado", detail)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, help="JSON con dimensiones medidas del robot")
-    parser.add_argument("--level", choices=("floor", "first"), required=True)
+    parser.add_argument("--level", choices=("floor", "first", "measured"), required=True)
+    parser.add_argument("--support-height-mm", type=float,
+                        help="Meta de horquillas en modo tres casos; apoyo medido en modo anterior")
+    parser.add_argument("--expected-forward-m", type=float,
+                        help="Distancia reciente validada por real_pick_trial en modo clásico")
     parser.add_argument("--execute", action="store_true", help="Autoriza comandos de base y elevador")
     parser.add_argument("--wait-for-ready", action="store_true",
                         help="Espera Ready Pick Up en pick_back_real/command antes de empezar")
@@ -679,12 +855,35 @@ def main(argv=None):
         parser.error("--wait-for-ready requiere --execute")
     try:
         cfg = PickConfig.load(args.config)
-        level = cfg.floor_level_mm if args.level == "floor" else cfg.first_level_mm
+        if args.level == 'measured':
+            if (cfg.face_source != 'classical' or args.support_height_mm is None or
+                    not math.isfinite(args.support_height_mm) or args.support_height_mm < 0):
+                raise ValueError('--level measured requiere altura finita y cara clásica')
+            if cfg.camera_case_heights_mm is not None:
+                if cfg.case_for_height_mm(args.support_height_mm) is None:
+                    goals = ', '.join(f'{case}={height:g}' for case, height in
+                                      cfg.camera_case_heights_mm.items())
+                    raise ValueError(f'la meta debe ser una de {goals} mm en modo tres casos')
+                level = args.support_height_mm
+            else:
+                level = (cfg.floor_level_mm if floor_support_valid(args.support_height_mm)
+                         else args.support_height_mm)
+        else:
+            if args.support_height_mm is not None:
+                raise ValueError('--support-height-mm requiere --level measured')
+            level = cfg.floor_level_mm if args.level == "floor" else cfg.first_level_mm
         cfg.insert_height_mm(level)
+        if args.expected_forward_m is not None and (
+                cfg.face_source != 'classical' or args.level not in ('floor', 'measured') or
+                not math.isfinite(args.expected_forward_m) or
+                not cfg.min_pick_distance_m <= args.expected_forward_m <= cfg.max_pick_distance_m):
+            raise ValueError('--expected-forward-m requiere cara clásica y distancia válida')
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         parser.error(str(exc))
     rclpy.init(args=ros_args, signal_handler_options=SignalHandlerOptions.NO)
-    node = PhysicalPickBack(cfg, level, args.execute, wait_for_ready=args.wait_for_ready)
+    node = PhysicalPickBack(cfg, level, args.execute, wait_for_ready=args.wait_for_ready,
+                            expected_forward_m=args.expected_forward_m,
+                            expected_support_mm=args.support_height_mm)
     executor = SingleThreadedExecutor()
     executor.add_node(node)
     interrupted = False

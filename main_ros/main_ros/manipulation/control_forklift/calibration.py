@@ -73,8 +73,8 @@ class Calibration:
             raise ValueError("La versión anterior no contiene estado de sesión")
         if self.schema_version == SCHEMA_VERSION:
             points = self.calibration_points
-            if not isinstance(points, list) or len(points) != 7:
-                raise ValueError("Se requieren B, cinco mediciones y T")
+            if not isinstance(points, list) or len(points) < 7:
+                raise ValueError("Se requieren B, al menos cinco mediciones y T")
             last_count = -1
             last_mm = -1.0
             for point in points:
@@ -92,15 +92,9 @@ class Calibration:
                 raise ValueError("B/T no coinciden con los extremos del mapa")
         elif self.calibration_points is not None:
             raise ValueError("La versión anterior no contiene mediciones intermedias")
-        if self.schema_version >= SESSION_SCHEMA_VERSION:
-            # Un JSON anterior podía guardar el cero dentro de ±3 mm. Se conserva
-            # ese cero al actualizar el software; los nuevos ajustes usan ±20 cuentas.
-            legacy_window = (round(3.0 * self.calibration_points[1]["counts"] /
-                                   self.calibration_points[1]["mm"])
-                             if self.schema_version == SCHEMA_VERSION
-                             else round(3.0 * span / self.travel_mm))
-            if abs(self.operational_bottom_counts - self.session_bottom_counts) > max(CONTROL_WINDOW_COUNTS, legacy_window):
-                raise ValueError("El cero operativo supera la ventana de B")
+        # La diferencia entre B de la FPGA y el cero físico puede superar la
+        # ventana de llegada. El switch define la altura; cada meta positiva se
+        # traduce a cuentas de la FPGA y se comprueba contra su recorrido seguro.
 
     @property
     def arrival_counts(self) -> int:

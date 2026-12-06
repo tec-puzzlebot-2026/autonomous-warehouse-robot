@@ -23,6 +23,7 @@ from rclpy.qos import qos_profile_sensor_data
 
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Float32
+from std_srvs.srv import Trigger
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import TransformBroadcaster
@@ -143,7 +144,11 @@ class WheelOdometry(Node):
         self.min_pub_ns = int(1e9 / rate) if rate > 0 else 0
         self.last_pub_ns = None
         self.w_left = None
+        self.w_right = None
+        self.left_at = None
+        self.right_at = None
         self.last_enc_ns = None
+        self.create_service(Trigger, '/wheel_odometry/reset', self.reset_pose)
 
         if self.input == "encoders":
             # The Hackerboard publishes both wheels at the same rate; the pose is
@@ -190,11 +195,14 @@ class WheelOdometry(Node):
 
     def on_left(self, msg):
         self.w_left = float(msg.data)
+        self.left_at = time.monotonic()
 
     def on_right(self, msg):
         now = self.get_clock().now()
         now_ns = now.nanoseconds
         w_right = float(msg.data)
+        self.w_right = w_right
+        self.right_at = time.monotonic()
         previous = self.last_enc_ns
         self.last_enc_ns = now_ns
         if self.w_left is None or previous is None:
@@ -208,6 +216,33 @@ class WheelOdometry(Node):
             self.get_logger().warn("Implausible wheel speed ignored")
             return
         self.integrate(self.w_left * dt, w_right * dt, dt, now.to_msg())
+
+    def reset_pose(self, _request, response):
+        """Zero the local pose only with fresh, stationary wheel telemetry."""
+        now = time.monotonic()
+        if self.input != 'encoders':
+            response.success = False
+            response.message = 'reset disponible sólo con encoders del robot real'
+        elif (self.left_at is None or self.right_at is None or
+              now - self.left_at > .6 or now - self.right_at > .6 or
+              self.w_left is None or self.w_right is None or
+              not math.isfinite(self.w_left) or not math.isfinite(self.w_right)):
+            response.success = False
+            response.message = 'faltan velocidades recientes de ambas ruedas'
+        elif abs(self.w_left * self.r_left) > .01 or abs(self.w_right * self.r_right) > .01:
+            response.success = False
+            response.message = 'las ruedas siguen en movimiento'
+        else:
+            self.x = self.y = self.theta = 0.0
+            self.P = np.zeros((3, 3))
+            self.previous = None
+            self.last_enc_ns = None
+            self.last_pub_ns = None
+            self.publish(self.get_clock().now().to_msg(), 0.0, 0.0)
+            response.success = True
+            response.message = 'odometría reiniciada en la posición actual'
+            self.get_logger().info(response.message)
+        return response
 
     # ==============================================
     # ENCODER CALLBACK

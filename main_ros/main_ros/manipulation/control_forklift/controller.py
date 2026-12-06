@@ -15,7 +15,8 @@ import time
 
 from .calibration import Calibration, SCHEMA_VERSION, SESSION_SCHEMA_VERSION, load, save
 from .link import DEFAULT_PORT, MotorLink
-from .protocol import IRReading, Position, Session, Status, simple, signed_frame
+from .protocol import (BottomSwitch, BottomSwitchD5, IRReading, Position,
+                       Session, Status, simple, signed_frame)
 
 
 def default_socket() -> str:
@@ -63,6 +64,12 @@ class Controller:
             payload = {"type": "ir", "fresh": event.fresh,
                        "status": event.status, "distance_mm": event.distance_mm,
                        "adc": event.adc, "sensor": event.sensor}
+        elif isinstance(event, BottomSwitch):
+            payload = {"type": "bottom_switch", "fresh": event.fresh,
+                       "pressed": event.pressed}
+        elif isinstance(event, BottomSwitchD5):
+            payload = {"type": "bottom_switch_d5", "fresh": event.fresh,
+                       "pressed": event.pressed}
         else:
             payload = {"type": "session", "token": event.token}
         self.sequence += 1
@@ -179,9 +186,56 @@ class Controller:
             save(self.path, self.calibration)
             self.checkpoint_pending = False
 
+    def set_homed_bottom(self, raw: int, relative: int) -> None:
+        """Record the switch reached by a completed zero goal in operate mode.
+
+        The FPGA may re-anchor its relative encoder at the switch.  The raw
+        encoder then no longer has to match the B saved before homing.
+        """
+        with self.lock:
+            saved = self.calibration
+            if saved is None or saved.schema_version < SESSION_SCHEMA_VERSION or self.raw is None:
+                raise ValueError("No hay calibración actual")
+            if self.mode != "R" or self.moving or abs(self.raw - raw) > saved.arrival_counts:
+                raise ValueError("El elevador no está detenido en modo operar o la posición cambió")
+            if not -2**31 <= relative < 2**31:
+                raise ValueError("La cuenta relativa no es signed32")
+            direction = 1 if saved.signed_span_counts > 0 else -1
+            # El switch es el cero físico, aunque la FPGA todavía reporte
+            # cuentas relativas al B anterior. Conservar el desfase permite
+            # traducir las siguientes metas de altura a esa referencia.
+            session_bottom = raw - direction * relative
+            updated = replace(saved, session_bottom_counts=session_bottom,
+                              operational_bottom_counts=raw, last_raw_counts=self.raw)
+            save(self.path, updated)
+            self.calibration = updated
+            self.checkpoint_pending = False
+
     def request(self, request: dict, client_id: str) -> dict:
         with self.lock:
             action = request.get("action")
+            if action == "readiness":
+                ready = (self.initialized and self.token_acknowledged and
+                         self.protocol_current and self.owner is None and
+                         self.calibration is not None and
+                         self.calibration.schema_version >= SESSION_SCHEMA_VERSION)
+                if self.owner is not None:
+                    reason = "controlador ocupado"
+                elif not self.initialized or not self.token_acknowledged:
+                    reason = "esperando telemetría de la FPGA"
+                elif not self.protocol_current:
+                    reason = "bitstream sin telemetría actual"
+                elif self.calibration is None or self.calibration.schema_version < SESSION_SCHEMA_VERSION:
+                    reason = "calibración no vigente"
+                else:
+                    reason = "listo"
+                return {"ready": ready, "reason": reason,
+                        "telemetry": self.initialized and self.token_acknowledged,
+                        "protocol_current": self.protocol_current,
+                        "calibrated": (self.calibration is not None and
+                                       self.calibration.schema_version >= SESSION_SCHEMA_VERSION),
+                        "occupied": self.owner is not None,
+                        "port": self.port, "calibration": str(self.path)}
             if action == "acquire":
                 if self.owner is not None:
                     raise ValueError(f"Modo {self.owner} en uso; cierra ese cliente primero")
@@ -210,7 +264,7 @@ class Controller:
                         "raw": self.raw, "mode": self.mode, "moving": self.moving}
             if action == "send":
                 frame = bytes.fromhex(request["frame"])
-                if frame[:1] not in (b"M", b"D", b"K", b"A", b"G", b"W", b"S", b"X"):
+                if frame[:1] not in (b"M", b"D", b"K", b"Z", b"A", b"G", b"W", b"S", b"X"):
                     raise ValueError("Comando reservado al controlador")
                 self._send(frame)
                 return {}
@@ -219,6 +273,9 @@ class Controller:
                 return {}
             if action == "set_operational_bottom":
                 self.set_operational_bottom(int(request["raw"]))
+                return {}
+            if action == "set_homed_bottom":
+                self.set_homed_bottom(int(request["raw"]), int(request["relative"]))
                 return {}
             if action == "calibration":
                 return {"calibration": asdict(self.calibration) if self.calibration else None}

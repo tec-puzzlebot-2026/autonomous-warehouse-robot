@@ -4,14 +4,16 @@ never past the distance left, and the pick aborts only after MAX_KICKS pushes.
 No ROS needed: the node object is built without __init__."""
 # Author: Raymundo Gomez
 
+from types import SimpleNamespace
 from unittest import mock
 
 from test_pick_back_ir import _pick_back
 
 
-def node():
+def node(unstick_kicks=True):
     pb = _pick_back()
     n = pb.PhysicalPickBack.__new__(pb.PhysicalPickBack)
+    n.cfg = SimpleNamespace(unstick_kicks=unstick_kicks)
     n.clock = 0.
     n._now = lambda: n.clock
     n.sent, n.aborted = [], []
@@ -71,3 +73,19 @@ def test_moving_again_cancels_the_push():
     n.sent.clear()
     run(n, 1., -.05, -.05, .12)                  # the push worked: it moves
     assert all(lin == -.05 for lin, _ in n.sent)
+
+
+def test_without_unstick_kicks_a_stalled_base_is_never_pushed():
+    pb, n = node(unstick_kicks=False)            # the real robot (pick_real.json)
+    run(n, 3 * (pb.STALL_S + pb.KICK_S), -.05, 0., .12)
+    assert n.kicks == 0 and not n.aborted
+    assert all(lin == -.05 for lin, _ in n.sent)
+
+
+def test_only_the_sim_config_pushes():
+    import json
+    from pathlib import Path
+    forklift = Path(__file__).resolve().parents[1] / 'config' / 'forklift'
+    assert json.loads((forklift / 'pick_sim.json').read_text())['unstick_kicks'] is True
+    for name in ('pick_real.json', 'pick_real_10cm_classical_trial.json'):
+        assert not json.loads((forklift / name).read_text()).get('unstick_kicks', False)
