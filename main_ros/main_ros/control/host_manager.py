@@ -418,7 +418,7 @@ class HostManager:
         ssh = str(self.robot.get('ssh', ''))
         opts = ' '.join(SSH_OPTS + ['-o', 'BatchMode=yes'])
         try:
-            probe = subprocess.run(['bash', '-c', f'ssh {opts} {shlex.quote(ssh)} true'],
+            probe = subprocess.run(['bash', '-c', f'ssh {opts} {shlex.quote(ssh)} date +%s'],
                                    capture_output=True, text=True, timeout=30)
         except subprocess.TimeoutExpired:
             probe = subprocess.CompletedProcess([], 255, '', 'timed out')
@@ -429,6 +429,8 @@ class HostManager:
                 self._log(f'  ssh needs a key: run once  ssh-copy-id {ssh}')
             self._log('  When the robot answers:  ros2 run main_ros fetch_robot_logs')
             return
+        self._check_robot_clock(probe.stdout)
+        before = set(list_runs(local))   # what `latest` could already show
         self._log(f'Copying the robot logs to {local} ...')
         timeout = float(f.get('timeout_s', 120.0))
         copied = 0
@@ -458,34 +460,65 @@ class HostManager:
             self._log('Robot logs: nothing copied. Try again with:  '
                       f'ros2 run main_ros fetch_robot_logs --mode {self.mode}')
             return
-        newest = link_latest_run(local)
+        newest, fresh = link_latest_run(local, known=before)
         if newest:
             self._log(f'  latest run: {os.path.join(local, "latest")} -> {newest}')
+        if newest and not fresh:
+            self._log('  WARNING: no NEW Program Manager run came from the robot this time, '
+                      'so latest still shows an older run. The robot side was not started '
+                      '(S in the monitor), or it stopped before it made its log folder; '
+                      'see ~/jetson_logs/main_ros_logs and the monitor window.')
+
+    def _check_robot_clock(self, stdout, max_skew_s=120.0):
+        """Warn when the robot clock is off: its run folders are named by it."""
+        try:
+            skew = float((stdout or '').strip().splitlines()[-1]) - time.time()
+        except (ValueError, IndexError):
+            return
+        if abs(skew) > max_skew_s:
+            self._log(f'  WARNING: the robot clock is {skew / 3600.0:+.2f} h off this PC '
+                      '(no internet on this hotspot, so no time sync?). Run folder names '
+                      'will look wrong. Set it from this PC:  '
+                      f'ssh -t {self.robot.get("ssh")} "sudo date -s @$(date +%s)"')
 
 
-def link_latest_run(local, prefix='program_manager_'):
-    """Point <local>/latest at the newest copied Program Manager run folder (any
-    subfolder of <local>); return that folder or None. Run folders are named
-    <prefix><mode>_<date>_<time>, so the newest is the largest name."""
-    runs = []
+def list_runs(local, prefix='program_manager_'):
+    """{run folder path: time stamp in its name} for every copied Program Manager
+    run under any subfolder of <local> (not through the `latest` link)."""
+    runs = {}
     for sub in sorted(os.listdir(local)) if os.path.isdir(local) else []:
         base = os.path.join(local, sub)
         if sub == 'latest' or not os.path.isdir(base) or os.path.islink(base):
             continue
         for name in os.listdir(base):
             if name.startswith(prefix) and os.path.isdir(os.path.join(base, name)):
-                runs.append((name.split('_', 3)[-1], os.path.join(base, name)))
+                runs[os.path.join(base, name)] = name.split('_', 3)[-1]
+    return runs
+
+
+def link_latest_run(local, prefix='program_manager_', known=None):
+    """Point <local>/latest at the run this copy brought in; return (folder, fresh).
+
+    `known` = the run folders that were here before the copy. A run that is new
+    since then wins even if the robot clock named it "older" (a robot with no
+    time sync names folders by a wrong clock). With no new run, latest keeps the
+    newest by name and fresh is False. Run folders are named
+    <prefix><mode>_<date>_<time>."""
+    runs = list_runs(local, prefix)
     if not runs:
-        return None
-    newest = max(runs)[1]
+        return None, False
+    new = {p: t for p, t in runs.items() if known is not None and p not in known}
+    pool = new or runs
+    newest = max(pool, key=lambda p: (pool[p], p))
+    fresh = bool(new) if known is not None else True
     link = os.path.join(local, 'latest')
     try:
         if os.path.islink(link) or os.path.exists(link):
             os.remove(link)
         os.symlink(newest, link)
     except OSError:
-        return None
-    return newest
+        return None, fresh
+    return newest, fresh
 
 
 def fetch_main(args=None):
