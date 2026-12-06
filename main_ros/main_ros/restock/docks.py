@@ -176,16 +176,24 @@ def mouth_center(grid, mouth, into, half_search=0.35, depths=(0.05, 0.10, 0.15, 
 
 
 def find_dock(grid, company, logo_xy, min_depth=0.25, min_width=0.18, search=1.5,
-              inside_fraction=0.6, entrance_standoff=0.35, max_inside=0.6, normal_hint=None):
+              inside_fraction=0.6, entrance_standoff=0.35, max_inside=0.6, normal_hint=None,
+              wall_normal_known=None):
     """The dock to the right of a logo, or None if no opening is found.
 
     normal_hint: direction from the logo toward where the robot saw it from (the
     landmark mapper records it); it makes the wall direction unambiguous.
+    wall_normal_known: the dock wall's outward normal, already known (logo_row_normal):
+    used as is. The logos hang on the thin posts between the trailers; the map's
+    walls right at a logo are the post's long sides, which a local estimate takes for
+    the wall (the search then runs along the post, into the arena, and finds nothing).
     """
-    normal = normal_hint if normal_hint is not None else wall_normal(grid, logo_xy)
-    if normal is None:
-        return None
-    normal = refine_normal(grid, logo_xy, normal)
+    if wall_normal_known is not None:
+        normal = wall_normal_known
+    else:
+        normal = normal_hint if normal_hint is not None else wall_normal(grid, logo_xy)
+        if normal is None:
+            return None
+        normal = refine_normal(grid, logo_xy, normal)
     wall = snap_to_wall(grid, logo_xy, normal)
     into = wrap(normal + math.pi)                     # facing the wall
     right = wrap(into - math.pi / 2)                  # right-hand side when facing it
@@ -221,16 +229,55 @@ def find_dock(grid, company, logo_xy, min_depth=0.25, min_width=0.18, search=1.5
     return Dock(company, entrance, inside, width, depth, (float(wall[0]), float(wall[1])))
 
 
+def logo_row_normal(logos, snap_deg=12.0, max_spread=0.25):
+    """The dock wall's outward normal from the logos themselves: they hang in one row on
+    the wall (one per trailer, on the posts between the openings), so the line through
+    them IS the wall. Its normal is taken on the side the robot saw them from (their
+    view directions), snapped to a map axis when within snap_deg (the trailers stand
+    square to the arena). None with fewer than two logos, or when they are not in a row
+    (farther than max_spread from the line: not one wall)."""
+    pts = [(float(v[0]), float(v[1])) for v in logos.values()]
+    if len(pts) < 2:
+        return None
+    p = np.asarray(pts)
+    c = p.mean(axis=0)
+    _, sv, vt = np.linalg.svd(p - c)
+    along = vt[0]
+    if np.ptp((p - c) @ along) < 0.3:
+        return None                                  # all in one spot: no direction
+    off = np.abs((p - c) @ vt[1])
+    if off.max() > max_spread:
+        return None
+    n = math.atan2(along[0], -along[1])              # one of the two normals
+    views = [v[2] for v in logos.values() if len(v) > 2 and v[2] is not None]
+    if views:
+        vx = sum(math.cos(a) for a in views)
+        vy = sum(math.sin(a) for a in views)
+        if math.cos(n) * vx + math.sin(n) * vy < 0:
+            n = wrap(n + math.pi)
+    else:
+        return None                                   # no side known
+    q = round(n / (math.pi / 2)) * (math.pi / 2)
+    if abs(wrap(n - q)) <= math.radians(snap_deg):
+        n = wrap(q)
+    return n
+
+
 def find_docks(grid, logos, **kw):
     """{company: Dock} for every logo whose dock is found.
 
     logos: {company: (x, y)} or {company: (x, y, view_yaw)}, where view_yaw points from
-    the logo toward the robot that saw it (used as the wall normal hint).
+    the logo toward the robot that saw it (used as the wall normal hint). With two or
+    more logos in a row, the wall's direction comes from that row (logo_row_normal).
     """
     out = {}
+    row = logo_row_normal(logos)
     for company, v in logos.items():
         hint = v[2] if len(v) > 2 and v[2] is not None else None
-        d = find_dock(grid, company, (v[0], v[1]), normal_hint=hint, **kw)
+        d = find_dock(grid, company, (v[0], v[1]), normal_hint=hint,
+                      wall_normal_known=row, **kw)
+        if d is None and row is not None:
+            d = find_dock(grid, company, (v[0], v[1]), normal_hint=hint, **kw)
         if d is not None:
             out[company] = d
     return out
