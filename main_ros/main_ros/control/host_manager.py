@@ -66,56 +66,98 @@ def parse_ws_url(url):
 ADDRESS_CACHE = os.path.expanduser('~/.cache/team_zero/robot_address')
 
 
-def _resolve(host, tries, wait):
+def _lookup(host, timeout):
+    """IPv4 address of `host`, or '' if it does not resolve within `timeout` s (a failing
+    mDNS lookup can block for many seconds: it runs in a thread that is let go)."""
+    out = []
+
+    def run():
+        try:
+            out.append(socket.getaddrinfo(host, 22, socket.AF_INET)[0][4][0])
+        except (socket.gaierror, OSError):
+            pass
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(timeout)
+    return out[0] if out else ''
+
+
+def _resolve(host, tries, wait, timeout=2.0):
     """IPv4 address of `host` ('' if it does not resolve in `tries` attempts)."""
     for k in range(max(1, tries)):
-        try:
-            return socket.getaddrinfo(host, 22, socket.AF_INET)[0][4][0]
-        except (socket.gaierror, OSError):
-            if k + 1 < tries:
-                time.sleep(wait)
+        ip = _lookup(host, timeout)
+        if ip:
+            return ip
+        if k + 1 < tries:
+            time.sleep(wait)
     return ''
+
+
+def _ssh_open(ip, timeout=2.0):
+    """True if something answers on the ssh port of `ip`."""
+    try:
+        with socket.create_connection((ip, 22), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def pin_robot_address(robot, log=print):
     """robot['ssh'] = user@<IP> for the whole session.
 
-    "jetson.local" (mDNS) often fails to resolve for a while on phone hotspots, and
-    every ssh (monitor, log copy) then fails. It is resolved once here (a few tries),
-    and the IP is used from then on; if it does not resolve at all, the last IP that
-    worked (~/.cache/team_zero/robot_address) is tried. Plain IPs / non-.local names:
-    unchanged.
+    "jetson.local" (mDNS) often fails to resolve on phone hotspots, and every ssh
+    (monitor, log copy) then fails. The robot is looked for once, in this order, and
+    the first address whose ssh port answers is used from then on:
+      1. the name (mDNS), a few quick tries (resolve_tries, 2 s each);
+      2. fallback_ips of the config (the Jetson's `hostname -I` on the usual networks);
+      3. the last IP that worked (~/.cache/team_zero/robot_address).
+    Plain IPs / non-.local names: unchanged.
     """
     ssh = str(robot.get('ssh', '') or '')
     user, _, host = ssh.rpartition('@')
     if not host or not host.endswith('.local'):
         return
-    ip = _resolve(host, int(robot.get('resolve_tries', 10)), 1.0)
     cache = {}
     try:
         with open(ADDRESS_CACHE) as f:
             cache = yaml.safe_load(f) or {}
     except (OSError, yaml.YAMLError):
         pass
+    tries = int(robot.get('resolve_tries', 3))
+    log(f'looking for the robot: {host} (mDNS, {tries} tries)...')
+    candidates = []
+    ip = _resolve(host, tries, 0.5)
     if ip:
-        cache[host] = ip
-        try:
-            os.makedirs(os.path.dirname(ADDRESS_CACHE), exist_ok=True)
-            with open(ADDRESS_CACHE, 'w') as f:
-                yaml.safe_dump(cache, f)
-        except OSError:
-            pass
-        log(f'robot {host} -> {ip}')
+        candidates.append((ip, f'{host} -> {ip}'))
     else:
-        ip = str(cache.get(host, '') or '')
-        if not ip:
-            log(f'WARNING: {host} does not resolve (mDNS) and no earlier address is '
-                'known: ssh will keep trying the name')
+        log(f'{host} does not resolve (mDNS)')
+    for fb in robot.get('fallback_ips', []) or []:
+        candidates.append((str(fb), f'fallback address {fb}'))
+    if cache.get(host):
+        candidates.append((str(cache[host]), f'last address that worked, {cache[host]}'))
+    seen = set()
+    for ip, how in candidates:
+        if ip in seen:
+            continue
+        seen.add(ip)
+        if _ssh_open(ip):
+            log(f'robot: {how}')
+            cache[host] = ip
+            try:
+                os.makedirs(os.path.dirname(ADDRESS_CACHE), exist_ok=True)
+                with open(ADDRESS_CACHE, 'w') as f:
+                    yaml.safe_dump(cache, f)
+            except OSError:
+                pass
+            robot['ssh_name'] = ssh
+            robot['ssh'] = f'{user}@{ip}' if user else ip
             return
-        log(f'WARNING: {host} does not resolve right now (mDNS); using its last '
-            f'address {ip}')
-    robot['ssh_name'] = ssh
-    robot['ssh'] = f'{user}@{ip}' if user else ip
+        log(f'no answer on ssh from {ip} ({how})')
+    log(f'WARNING: the robot was not found ({host}, '
+        f'{", ".join(str(x) for x in robot.get("fallback_ips", []) or []) or "no fallback_ips"}'
+        '): is it on and on the same network? `hostname -I` on the Jetson gives its '
+        'address: add it to fallback_ips in host_manager.yaml. ssh keeps trying the name.')
 
 
 # ssh to the robot: new IPs are accepted (the robot's key, not a stranger's: it is

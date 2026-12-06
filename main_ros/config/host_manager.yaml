@@ -15,6 +15,11 @@ robot:
     foxglove: ws://100.67.81.84:8765
   real:                           # the Jetson on the robot
     ssh: puzzlebot@jetson.local   # mDNS name: works whichever phone the Jetson is on
+    # jetson.local is tried first; when mDNS fails (phone hotspots often block it),
+    # these addresses, then the last one that worked. Add the Jetson's `hostname -I`
+    # for each network it is used on.
+    fallback_ips: [172.24.169.129, 10.167.124.129]
+    resolve_tries: 3              # quick mDNS tries (2 s each) before the fallbacks
     container: ""
     setup: "source /opt/ros/humble/setup.bash && source ~/te3003b_ws/install/setup.bash"
     foxglove: ws://localhost:8765 # the bridge runs on this PC (local_bridge)
