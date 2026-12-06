@@ -21,8 +21,10 @@ robot:
     local_bridge: true            # the Jetson has no foxglove_bridge: run it here over DDS
     fetch_logs:                   # on close: copy the robot's logs to this PC (ssh key login)
       enabled: true               # by hand any time: ros2 run main_ros fetch_robot_logs
-      local_dir: ~/jetson_logs    # one subfolder per remote dir
+      local_dir: ~/jetson_logs    # one subfolder per remote dir; latest -> the newest run
       remote_dirs:                # on the Jetson ("~" = its home)
+        - ~/main_ros_logs         # where the Program Manager writes there (the fallback
+                                  # when the install is not a symlink into the sources)
         - ~/te3003b_ws/src/autonomous-warehouse-robot/main_ros/logs
         - ~/.ros/puzzlebot_bringup
         - ~/perf_logs             # tegrastats / top captures, if you write them there

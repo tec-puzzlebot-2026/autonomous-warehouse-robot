@@ -415,6 +415,35 @@ class HostManager:
         if copied == 0:
             self._log('Robot logs: nothing copied. Try again with:  '
                       f'ros2 run main_ros fetch_robot_logs --mode {self.mode}')
+            return
+        newest = link_latest_run(local)
+        if newest:
+            self._log(f'  latest run: {os.path.join(local, "latest")} -> {newest}')
+
+
+def link_latest_run(local, prefix='program_manager_'):
+    """Point <local>/latest at the newest copied Program Manager run folder (any
+    subfolder of <local>); return that folder or None. Run folders are named
+    <prefix><mode>_<date>_<time>, so the newest is the largest name."""
+    runs = []
+    for sub in sorted(os.listdir(local)) if os.path.isdir(local) else []:
+        base = os.path.join(local, sub)
+        if sub == 'latest' or not os.path.isdir(base) or os.path.islink(base):
+            continue
+        for name in os.listdir(base):
+            if name.startswith(prefix) and os.path.isdir(os.path.join(base, name)):
+                runs.append((name.split('_', 3)[-1], os.path.join(base, name)))
+    if not runs:
+        return None
+    newest = max(runs)[1]
+    link = os.path.join(local, 'latest')
+    try:
+        if os.path.islink(link) or os.path.exists(link):
+            os.remove(link)
+        os.symlink(newest, link)
+    except OSError:
+        return None
+    return newest
 
 
 def fetch_main(args=None):
