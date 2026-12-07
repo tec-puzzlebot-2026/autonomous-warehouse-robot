@@ -87,7 +87,7 @@ modes:
       # Boxes only from mid range (sim: 3.0 m): from farther, the 640x480 camera places
       # them decimetres off and Sendero stops in the wrong spot (or the box is "not
       # where ours is" when it gets there). They are seen again from a nearer viewpoint.
-      max_far_range: 2.0
+      max_far_range: 1.5
       # Delivery on the real arena: the first box goes 20 cm deeper than the map's
       # inside point (it stopped ~30 cm short of the back wall); a trailer that looks
       # full still takes the box, 10 cm past its mouth (the boxes are emptied by hand);

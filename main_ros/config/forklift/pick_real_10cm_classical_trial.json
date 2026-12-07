@@ -12,7 +12,7 @@
   "floor_level_mm": 0,
   "first_level_mm": 20,
   "fork_clearance_mm": 3,
-  "insertion_depth_m": 0.075,
+  "insertion_depth_m": 0.09,
   "fixed_pallet_gap_m": 0.10,
   "lift_stall_accept_mm": 8.0,
   "lift_stall_min_rise_mm": 12.0,

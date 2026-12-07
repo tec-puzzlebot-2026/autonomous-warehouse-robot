@@ -154,7 +154,7 @@ def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():
     restock = yaml.safe_load(open(os.path.join(here, 'restock.yaml')))['restock']
     drive = cfg.fixed_pallet_gap_m + cfg.insertion_depth_m
     inside = drive - restock['dock_handoff_gap']
-    assert abs(drive - 0.175) < 1e-6 and 0.04 <= inside <= 0.10
+    assert abs(drive - 0.19) < 1e-6 and 0.04 <= inside <= 0.10
     assert abs(restock['robot_front_x'] - cfg.fork_reach_m) < 0.005
     # with the new battery the lift reaches its goals: every case ends near 5 cm
     # (floor), 50 mm (rack: 28.5 + 21.5) and 90 mm (platform: 60 + 30), all under the
