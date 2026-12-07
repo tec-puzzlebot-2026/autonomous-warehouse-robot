@@ -231,7 +231,7 @@ stale_process_patterns:
   - 'lib/main_ros/differential_drive( |$)'
   - 'lib/robot_state_publisher/robot_state_publisher( |$)'
   - 'lib/rf2o_laser_odometry/rf2o_laser_odometry_node( |$)'
-  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_operate_when_ready|forklift_controller|forklift_support_case)( |$)'
+  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_operate_when_ready|forklift_controller|forklift_support_case|forklift_diag)( |$)'
 
 # =============================================================================
 # Steps, started in this order. Each waits for its readiness checks before
@@ -478,6 +478,19 @@ steps:
   # Real: the lift. forklift_controller owns the Tang's serial port (it is not a ROS
   # node: ready once its socket exists); forklift_operate is the ROS side
   # (forklift/target_height_mm in, current_height_mm, state, the IR readings out).
+  # Lift diagnostics for the whole restocking stage (forklift_diag.txt in the run's log
+  # folder): /forklift/state and both bottom switches as they change, the controller's
+  # telemetry / handshake every second, the Tang's USB device present / gone, and the
+  # kernel's USB messages (disconnects, error -71).
+  - name: forklift_diag
+    modes: [real]
+    when: {forklift: real}
+    stage: restocking
+    cmd: "ros2 run main_ros forklift_diag --socket {forklift_socket} --port {forklift_port}"
+    ready:
+      - message: /forklift/diag/alive
+    timeout_s: 20
+
   - name: forklift_controller
     modes: [real]
     when: {forklift: real}        # not with forklift: nofork
@@ -497,8 +510,10 @@ steps:
     cmd: "ros2 run main_ros forklift_operate_when_ready --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket} --timeout 60"
     ready:
       - message: /forklift/current_height_mm
-    timeout_s: 75
-    hint: "forklift_controller must be running (its socket: forklift_socket); the Tang answering on its serial port."
+    # up to 60 s for the FPGA, then the lift drives down to its bottom switch (D3/D5)
+    # before the first height is published
+    timeout_s: 150
+    hint: "The height comes only after the physical zero: the lift must reach its bottom switch D3/D5. See forklift_diag.txt (state, switches, controller, USB) and forklift_operate.txt (estado: ...)."
 
   # The camera's support case in front of the forks (PISO, RACK, PLATAFORMA) on
   # /forklift/support_case: the bridge picks the fork height from it.

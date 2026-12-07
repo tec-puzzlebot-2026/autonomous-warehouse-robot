@@ -86,6 +86,10 @@ class ForkliftNode(Node):
             "Meta 0: contacto estable de D3 o D5; B se actualiza al confirmarlo.")
 
     def publish_state(self, state: str) -> None:
+        if state != getattr(self, "_logged_state", None):
+            # each change in the log (forklift_operate.txt): where the start-up stopped
+            self.get_logger().info("estado: " + state)
+            self._logged_state = state
         self.state_pub.publish(String(data=state))
 
     def fail(self, message: str) -> None:
