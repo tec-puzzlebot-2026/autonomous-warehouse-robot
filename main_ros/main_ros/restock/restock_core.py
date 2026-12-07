@@ -1555,9 +1555,13 @@ class RestockCore:
 
     def _odom(self):
         """Wheel-odometry pose (smooth, for the short moves), else the SLAM pose."""
+        # a stale odometry gives None (the callers wait): never the SLAM pose instead,
+        # it is in the map frame while the face line is in the odometry frame (run of
+        # 2026-12-07 19:51: the robot drove 2 m off a line it was already on)
         f = getattr(self.p, 'odom_pose', None)
-        pose = f() if f else None
-        return pose if pose is not None else self.p.slam_pose()
+        if f is None:
+            return self.p.slam_pose()
+        return f()
 
     def _level_z(self, level):
         heights = self.spec.level_heights
