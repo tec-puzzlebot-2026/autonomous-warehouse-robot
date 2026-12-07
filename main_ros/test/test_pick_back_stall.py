@@ -85,9 +85,23 @@ def test_a_stall_barely_above_the_insertion_still_aborts():
     assert o.aborted and 'GOAL_NOT_REACHED' in o.aborted
 
 
-def test_the_real_config_never_uses_the_0_mm_goal_in_a_pick():
+def test_the_real_config_keeps_the_rack_stall_rule():
     import os
     from main_ros.manipulation.control_forklift.pick_geometry import PickConfig
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'forklift')
     cfg = PickConfig.load(os.path.join(here, 'pick_real_10cm_classical_trial.json'))
-    assert min(cfg.camera_case_heights_mm.values()) > 0 and cfg.lift_stall_min_rise_mm == 12.0
+    assert cfg.camera_case_heights_mm['PISO'] == 0.0 and cfg.lift_stall_min_rise_mm == 12.0
+
+
+def test_arrived_counts_with_the_height_a_few_mm_off_after_a_rezero():
+    """Second tries of 2026-12-07: ARRIVED at the insertion goal, pick_back timed out in
+    ajustando_altura. ARRIVED (operate's own window) with the height <= 8 mm off is in."""
+    o, clock = lifting()
+    o.phase, o.lift_goal, o.lift_ack = 'ajustando_altura', 28.5, True
+    o.lift_sent_seq = o.seq
+    clock['t'] += 0.1
+    o.receive('lift_state', Msg('ARRIVED'))
+    o.receive('height', Msg(24.0))                    # 4.5 mm off
+    assert o.lift_arrived()
+    o.receive('height', Msg(18.0))                    # 10.5 mm off: no
+    assert not o.lift_arrived()

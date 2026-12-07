@@ -322,7 +322,7 @@ def test_raised_forks_are_lowered_before_the_pick():
     assert downs == ['forks_down'] and not started
     awaited[0][0]()                                   # lowered: now the pick
     assert started == [True]
-    c2, _, _, _, downs2 = _forks_core(0.4)            # already down: straight to the pick
+    c2, _, _, _, downs2 = _forks_core(6.0)            # already down (6 mm): to the pick
     started2 = []
     c2._start_pick = lambda: started2.append(True)
     c2.ph = {}

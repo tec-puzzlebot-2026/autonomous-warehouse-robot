@@ -156,10 +156,13 @@ def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():
     inside = drive - restock['dock_handoff_gap']
     assert abs(drive - 0.175) < 1e-6 and 0.04 <= inside <= 0.10
     assert abs(restock['robot_front_x'] - cfg.fork_reach_m) < 0.005
-    # the lift is sent 58 mm up and a stall at most 8 mm short counts: the box ends at
-    # 50 mm or more (the motor stalls a few mm short under a box)
-    assert all(v == 58.0 for v in cfg.camera_case_lift_travel_mm.values())
-    assert cfg.lift_travel_mm == 58 and cfg.lift_travel_mm - cfg.lift_stall_accept_mm >= 50
+    # with the new battery the lift reaches its goals: every case ends near 5 cm
+    # (floor), 50 mm (rack: 28.5 + 21.5) and 90 mm (platform: 60 + 30), all under the
+    # lift's 112.95 mm limit (118 was refused: "Altura fuera de 0..112.95 mm")
+    ends = {c: cfg.camera_case_heights_mm[c] + cfg.camera_case_lift_travel_mm[c]
+            for c in cfg.camera_case_heights_mm}
+    assert ends == {'PISO': 50.0, 'RACK': 50.0, 'PLATAFORMA': 90.0}
+    assert max(ends.values()) < 112.95
 
 
 def test_a_lift_in_fault_fails_the_pick_at_once():

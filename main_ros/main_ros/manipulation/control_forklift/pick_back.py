@@ -343,6 +343,8 @@ class PhysicalPickBack(Node):
         self.lift_sent_seq = self.seq
         self.lift.publish(Float64(data=float(height_mm)))
 
+    ARRIVED_HEIGHT_MM = 8.0
+
     def lift_arrived(self):
         state, height = self.fresh("lift_state", .8), self.fresh("height", .8)
         if getattr(self, "lift_stall_ok", False):
@@ -352,11 +354,26 @@ class PhysicalPickBack(Node):
                     state.data.startswith(("GOAL_NOT_REACHED", "STOPPED", "READY_STOPPED")) and
                     height is not None and math.isfinite(height.data) and
                     reached - 2.0 * self.cfg.lift_tolerance_mm <= height.data)
+        # ARRIVED is forklift_operate's own check (encoder within its window); the
+        # height topic can sit a few mm off it after a set-down re-zeroed the reference
+        # at the bottom switch (the second tries timed out in "ajustando_altura" with the
+        # lift ARRIVED, run of 2026-12-07): with ARRIVED, ARRIVED_HEIGHT_MM is enough
+        tol = max(self.cfg.lift_tolerance_mm, self.ARRIVED_HEIGHT_MM)
         return (self.lift_ack and state is not None and state.data == "ARRIVED" and
                 self.arrival_seq.get("lift_state", 0) > self.lift_sent_seq and
                 height is not None and self.arrival_seq.get("height", 0) > self.lift_sent_seq and
                 math.isfinite(height.data) and
-                abs(height.data-self.lift_goal) <= self.cfg.lift_tolerance_mm)
+                abs(height.data-self.lift_goal) <= tol)
+
+    def lift_report(self):
+        """'; elevador: meta, altura, estado' while a lift goal is pending (timeouts)."""
+        if self.lift_goal is None:
+            return ""
+        state, height = self.fresh("lift_state", 5.0), self.fresh("height", 5.0)
+        return (f"; elevador: meta {self.lift_goal:.1f} mm, altura "
+                f"{'sin datos' if height is None else f'{height.data:.1f} mm'}, estado "
+                f"{'sin datos' if state is None else state.data}, "
+                f"{'meta aceptada' if self.lift_ack else 'meta sin acuse'}")
 
     def settled(self, condition, seconds):
         if not condition:
@@ -716,7 +733,7 @@ class PhysicalPickBack(Node):
         limits = {"observando": 60, "ajustando_altura": 20, "insertando": 18,
                   "deteniendo": 4, "levantando": 20, "regresando": 25, "estabilizando": 4}
         if now-self.start_at > 120 or now-self.phase_started > limits[self.phase]:
-            self.abort(f"tiempo agotado en {self.phase}: {self.detail}")
+            self.abort(f"tiempo agotado en {self.phase}: {self.detail}" + self.lift_report())
             return
         if self.execute:
             if self.count_publishers(self.drive.topic_name) > 1 or self.count_publishers(self.lift.topic_name) > 1:

@@ -325,7 +325,9 @@ class RestockSettings:
     align_timeout_s: float = 45.0
     drive_timeout_s: float = 20.0
     # forks higher than this [mm] when a pick starts or a box task ends: lowered first
-    forks_down_mm: float = 5.0
+    # (10: at the bottom the height topic can read ~6 mm after a re-zero, run of
+    # 2026-12-07, and the robot lowered forks that were already down)
+    forks_down_mm: float = 10.0
     # Into a trailer that stalls (a wheel caught on the trailer): having driven at least
     # this share of the way in, the box is set down where the robot is; less, it backs
     # out the way it came and waits at the entrance (Sendero has no path from inside).
