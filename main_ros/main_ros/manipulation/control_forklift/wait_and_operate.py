@@ -7,6 +7,8 @@ from pathlib import Path
 import socket
 import time
 
+from main_ros.control.direct_exec import run_argv
+
 
 def readiness(socket_path, timeout=1.0):
     with socket.socket(socket.AF_UNIX) as link:
@@ -42,10 +44,12 @@ def main():
                 raise RuntimeError('el socket pertenece a otro puerto o archivo de calibración')
             if status['ready']:
                 print('FPGA lista; iniciando forklift_operate', flush=True)
-                os.execvp('ros2', ['ros2', 'run', 'main_ros', 'forklift_operate',
-                                   '--port', args.port, '--calibration', args.calibration,
-                                   '--socket', args.socket, '--ros-args',
-                                   '-p', 'use_sim_time:=false'])
+                # the executable itself, not `ros2 run` (no wrapper process left)
+                argv = run_argv('main_ros', 'forklift_operate',
+                                ['--port', args.port, '--calibration', args.calibration,
+                                 '--socket', args.socket, '--ros-args',
+                                 '-p', 'use_sim_time:=false'])
+                os.execvp(argv[0], argv)
             notice = status['reason']
         except (OSError, ConnectionError, ValueError) as exc:
             notice = str(exc)

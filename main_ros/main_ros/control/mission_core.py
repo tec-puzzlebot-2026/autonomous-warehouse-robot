@@ -162,6 +162,9 @@ class Step:
             parallel); its readiness is still checked in order.
         off_in_restocking: True = not needed in stage 4: closed (or never
             started) when restocking begins, so the CPU goes to the box detectors.
+        oneshot: True = a job, not a server: it is done (and ready) when it exits with
+            code 0 (forklift_home: the lift's start-up zero); any other exit code is
+            a failure. It is not restarted and its exit is not a crash.
     """
     name: str
     cmd: str = ''
@@ -173,6 +176,7 @@ class Step:
     stage: str = 'core'
     with_previous: bool = False
     off_in_restocking: bool = False
+    oneshot: bool = False
 
     @property
     def external(self):
@@ -421,7 +425,8 @@ class MissionCore:
             return
         step = steps[op['i']]
         if op['phase'] == 'check':
-            if self.p.alive(step) and self.p.ready(step):
+            if self.finished(step) or (not step.oneshot and self.p.alive(step)
+                                       and self.p.ready(step)):
                 op['i'] += 1
                 return
             if not step.external and not self.p.alive(step):
@@ -434,15 +439,17 @@ class MissionCore:
                 j = op['i'] + 1
                 while j < len(steps) and steps[j].with_previous:
                     nxt = steps[j]
-                    if not nxt.external and not self.p.alive(nxt):
+                    if not nxt.external and not self.p.alive(nxt) \
+                            and not self.finished(nxt):
                         ok, msg = self.p.launch(nxt)
                         if ok:
                             self._event(f'started {nxt.name} (in parallel)')
                     j += 1
             op['phase'], op['t0'] = 'wait', now
-            self.detail = f'{step.name}: waiting for {describe_checks(step.ready)}'
+            self.detail = (f'{step.name}: running (done when it exits)' if step.oneshot else
+                           f'{step.name}: waiting for {describe_checks(step.ready)}')
             return
-        if self.p.ready(step):
+        if self.finished(step) if step.oneshot else self.p.ready(step):
             self._event(f'{step.name} ready ({now - op["t0"]:.1f} s)')
             op['i'] += 1
             op['phase'] = 'check'
@@ -454,8 +461,16 @@ class MissionCore:
             return
         if now - op['t0'] > step.timeout:
             hint = f' {step.hint}' if step.hint else ''
-            self._step_failed(step, f'{step.name}: no {describe_checks(step.ready)} '
+            what = 'end' if step.oneshot else describe_checks(step.ready)
+            self._step_failed(step, f'{step.name}: no {what} '
                               f'after {step.timeout:.0f} s.{hint}', show_log=True)
+
+    def finished(self, step):
+        """A oneshot step that ran and exited with code 0."""
+        if not step.oneshot or step.external:
+            return False
+        return bool(self.p.was_launched(step)) and not self.p.alive(step) \
+            and self.p.exit_code(step) == 0
 
     def _step_failed(self, step, reason, show_log=False):
         """A step did not come up: stop (critical) or warn and go on (optional)."""
@@ -863,7 +878,7 @@ class MissionCore:
     def _check_health(self):
         """A critical script that died halts the robot."""
         for step in self.steps:
-            if step.external or not step.critical:
+            if step.external or not step.critical or step.oneshot:
                 continue
             if self.p.was_launched(step) and not self.p.alive(step):
                 self._fault(f'{step.name} stopped (exit code {self.p.exit_code(step)}); '

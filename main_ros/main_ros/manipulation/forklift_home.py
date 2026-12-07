@@ -8,13 +8,15 @@ in the full program this node does, with the dashboard's tested sequence
 (trial_dashboard_core.ZeroCoordinator): one 0 mm goal, its acknowledgement
 ("GOAL_SENT 0.00 mm"), then the arrival at the switch with a height of about 0 mm.
 A refused or failed zero is retried (up to --attempts). Once the zero is confirmed it
-closes its publisher (the lift then only takes goals from the bridge / pick_back) and
-stays idle, so the Program Manager sees it running.
+exits with code 0 (the lift then only takes goals from the bridge / pick_back); a zero
+that failed every attempt exits with code 1. The Program Manager runs it as a oneshot
+step: exit code 0 = ready, and no idle process left on the 2 GB Jetson.
 
 Usage: ros2 run main_ros forklift_home [--attempts 3]
 """
 
 import argparse
+import sys
 import time
 
 import rclpy
@@ -33,6 +35,7 @@ class ForkliftHome(Node):
         self.height = self.height_at = None
         self.retry_at = None
         self.done = False
+        self.result = None                 # exit code once finished: 0 zero, 1 failed
         self.pub = self.create_publisher(Float64, 'forklift/target_height_mm', 10)
         self.create_subscription(String, 'forklift/state', self.on_state, 10)
         self.create_subscription(Float64, 'forklift/current_height_mm', self.on_height, 10)
@@ -67,13 +70,15 @@ class ForkliftHome(Node):
             self.get_logger().info('0 mm sent: lowering the forks to the bottom switch (D3/D5)')
         elif event == 'done':
             self.done = True
-            self.destroy_publisher(self.pub)
+            self.result = 0
             self.get_logger().info(f'zero confirmed at the bottom switch: height '
                                    f'{self.height:.1f} mm; the lift is ready')
         elif event == 'failed':
             self.attempts_left -= 1
             if self.attempts_left <= 0:
                 self.get_logger().error('start-up zero failed: ' + self.zero.error)
+                self.done = True
+                self.result = 1
                 return
             self.get_logger().warn(f'start-up zero failed ({self.zero.error}); '
                                    f'trying again in 3 s ({self.attempts_left} left)')
@@ -86,14 +91,19 @@ def main():
     args, _ = parser.parse_known_args()
     rclpy.init()
     node = ForkliftHome(max(1, args.attempts))
+    code = 130
     try:
-        rclpy.spin(node)
+        while rclpy.ok() and node.result is None:
+            rclpy.spin_once(node, timeout_sec=0.2)
+        if node.result is not None:
+            code = node.result
     except KeyboardInterrupt:
         pass
     finally:
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+    sys.exit(code)
 
 
 if __name__ == '__main__':

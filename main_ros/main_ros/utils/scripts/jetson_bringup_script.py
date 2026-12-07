@@ -97,6 +97,16 @@ def pids_of(pattern, exact=False):
     return [int(x) for x in result.stdout.split() if x.isdigit() and int(x) not in own]
 
 
+def ros2_run(package, executable, *args):
+    """argv of a ROS 2 executable: <prefix>/lib/<package>/<executable> itself, so no
+    `ros2 run` wrapper process (~35 MB each on the 2 GB Nano) stays alive next to it."""
+    try:
+        from main_ros.control.direct_exec import run_argv
+    except ImportError:
+        return ["ros2", "run", package, executable, *args]
+    return run_argv(package, executable, args, env)
+
+
 def start(cmd, label, **kwargs):
     log(f"Starting {label}: {' '.join(cmd)}")
     return subprocess.Popen(cmd, env=env, start_new_session=True, **kwargs)
@@ -131,8 +141,8 @@ def start_agent():
     path = os.path.join(LOG_DIR, "micro_ros_agent.log")
     agent_log = open(path, "w")
     agent_process = start(
-        ["ros2", "run", "micro_ros_agent", "micro_ros_agent",
-         "serial", "--dev", SERIAL_PORT, "-b", str(BAUD_RATE)],
+        ros2_run("micro_ros_agent", "micro_ros_agent",
+                 "serial", "--dev", SERIAL_PORT, "-b", str(BAUD_RATE)),
         "micro-ROS agent", stdout=agent_log, stderr=subprocess.STDOUT)
     log(f"  agent output -> {path}")
     deadline = time.monotonic() + 15
@@ -186,12 +196,12 @@ def start_lidar():
     if not os.path.exists(LIDAR_PORT):
         raise RuntimeError(f"{LIDAR_PORT} not found - is the LiDAR connected?")
     lidar_process = start(
-        ["ros2", "run", "sllidar_ros2", "sllidar_node", "--ros-args",
-         "-p", f"serial_port:={LIDAR_PORT}",
-         "-p", f"serial_baudrate:={LIDAR_BAUD}",
-         "-p", f"frame_id:={LIDAR_FRAME}",
-         "-p", "angle_compensate:=true",
-         "-r", f"scan:={LIDAR_TOPIC}"],
+        ros2_run("sllidar_ros2", "sllidar_node", "--ros-args",
+                 "-p", f"serial_port:={LIDAR_PORT}",
+                 "-p", f"serial_baudrate:={LIDAR_BAUD}",
+                 "-p", f"frame_id:={LIDAR_FRAME}",
+                 "-p", "angle_compensate:=true",
+                 "-r", f"scan:={LIDAR_TOPIC}"),
         "LiDAR driver")
     time.sleep(3)
     if lidar_process.poll() is not None:
@@ -218,10 +228,10 @@ def start_camera_launch():
 def start_relay():
     global relay_process
     relay_process = start(
-        ["ros2", "run", "main_ros", "differential_drive", "--ros-args",
-         "-p", f"max_linear:={MAX_LINEAR}",
-         "-p", f"max_angular:={MAX_ANGULAR}",
-         "-p", f"cmd_timeout:={CMD_TIMEOUT}"],
+        ros2_run("main_ros", "differential_drive", "--ros-args",
+                 "-p", f"max_linear:={MAX_LINEAR}",
+                 "-p", f"max_angular:={MAX_ANGULAR}",
+                 "-p", f"cmd_timeout:={CMD_TIMEOUT}"),
         "velocity relay")
     time.sleep(1.5)
     if relay_process.poll() is not None:

@@ -61,6 +61,7 @@ from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 from main_ros.control import mission_core as mc
+from main_ros.control.direct_exec import direct_command
 from main_ros.control.process_supervisor import ProcessSupervisor, run_log_dir
 from main_ros.restock import mission_store as ms
 
@@ -178,6 +179,10 @@ class ProgramManager(Node):
         restock_only = restock_only or bool(deliver_only)
         # Debug: every detector on the whole mission (ArUco too), for the overlay
         self.vision_debug = bool(self.declare_parameter('vision_debug', False).value)
+        # Debug tools (vision_overlay, forklift_diag, the top capture): off on the robot
+        # by default (the 2 GB Jetson ran out of RAM), on with debug:=true
+        debug = str(self.declare_parameter('debug', False).value).strip().lower()
+        self.debug_tools = debug in ('true', '1', 'yes', 'on') or self.vision_debug
         # real | nofork (= placeholder): overrides the mode's forklift (program_manager.yaml)
         forklift_arg = str(self.declare_parameter('forklift', '').value or '').strip().lower()
         # wheels | laser: overrides the mode's odom_source (program_manager.yaml)
@@ -206,6 +211,9 @@ class ProgramManager(Node):
             if key.endswith('_model') and not os.path.isabs(value):
                 value = os.path.join(self.placeholders['models_dir'], value)
             self.placeholders[key] = value
+        if self.debug_tools:
+            self.placeholders['debug_tools'] = 'on'
+        self.placeholders.setdefault('debug_tools', 'off')
         if odom_source:
             if odom_source not in ('wheels', 'laser'):
                 raise ValueError(f'odom_source must be "wheels" or "laser", got "{odom_source}"')
@@ -268,7 +276,8 @@ class ProgramManager(Node):
             for st in self.steps:
                 if st.name == 'aruco_detector':
                     st.off_in_restocking = False
-        perf = [dict(c) for c in (mode_cfg.get('perf_capture') or []) if c and c.get('cmd')]
+        perf = [dict(c) for c in (mode_cfg.get('perf_capture') or []) if c and c.get('cmd')
+                and (self.debug_tools or not c.get('debug_only'))]
         self.sup = ProcessSupervisor(self.log_dir, logger=self._log_line,
                                      not_in_all=list(self.cfg.get('not_in_all_log', []) or [])
                                      + [str(c.get('name', 'perf')) for c in perf])
@@ -381,7 +390,8 @@ class ProgramManager(Node):
                 hint=str(raw.get('hint', '')),
                 stage=str(raw.get('stage', 'core')),
                 with_previous=bool(raw.get('with_previous', False)),
-                off_in_restocking=bool(raw.get('off_in_restocking', False))))
+                off_in_restocking=bool(raw.get('off_in_restocking', False)),
+                oneshot=bool(raw.get('oneshot', False))))
             if raw.get('todo'):
                 steps[-1].hint = (f'This {self.mode} step is not configured yet '
                                   '(todo: true in program_manager.yaml). ' + steps[-1].hint)
@@ -417,7 +427,9 @@ class ProgramManager(Node):
             (kind, value), = check.items()
             if kind == 'message':
                 self._drop_probe(value)
-        return self.sup.start(step.name, ' '.join(step.cmd.format(**self.placeholders).split()))
+        cmd = ' '.join(step.cmd.format(**self.placeholders).split())
+        # without the `ros2 run` wrapper: one process per script instead of two
+        return self.sup.start(step.name, direct_command(cmd, self.sup.env))
 
     def alive(self, step):
         return True if step.external else self.sup.alive(step.name)
@@ -777,7 +789,8 @@ class ProgramManager(Node):
         snap = self.core.snapshot()
         snap['steps'] = [{
             'name': s.name, 'external': s.external,
-            'alive': self.alive(s), 'ready': self.ready(s) if self.alive(s) else False,
+            'alive': self.alive(s),
+            'ready': (self.ready(s) if self.alive(s) else False) or self.core.finished(s),
             'pid': (self.sup.get(s.name).pid if self.sup.get(s.name) else None),
             'starts': self.sup.starts.get(s.name, 0),
             'exit_code': None if s.external else self.sup.exit_code(s.name),

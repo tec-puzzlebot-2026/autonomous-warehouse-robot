@@ -16,6 +16,12 @@
 #                   installed package; set models_dir under a mode to use another one)
 #   + every key under modes.<mode>.placeholders (topics, model files: a bare file
 #     name is looked up in {models_dir})
+#   {debug_tools}   on | off: the debugging scripts (vision_overlay, forklift_diag, the
+#                   top capture). Real robot: off (the 2 GB Jetson ran out of RAM and CPU
+#                   with them); on with debug:=true (or vision_debug:=true) at launch.
+#
+# A "ros2 run PKG EXE ..." command is started as <prefix>/lib/PKG/EXE directly: the
+# ros2 run wrapper would stay alive next to every script (~35 MB each on the Nano).
 #
 # Readiness checks ("ready", all must hold):
 #   message: /topic   a message arrived (data is really flowing)
@@ -35,6 +41,7 @@ modes:
     placeholders:
       scan_raw: /laser_scan                 # the LiDAR
       cmd_vel_in: /cmd_vel                  # velocity commands (Sendero, Frontera, restock)
+      debug_tools: "on"                     # the Spark has the memory: overlay always on
       # The sim forklift does not turn in place below ~0.8 rad/s (0.8 jerky, 1.0 smooth):
       # restocking's own turns start at this (restock.yaml turn_min_speed otherwise).
       turn_min_speed: 1.0
@@ -92,9 +99,17 @@ modes:
       - name: perf_tegrastats   # RAM, swap, CPU per core, GPU (GR3D), temperatures, 1 s
         cmd: "tegrastats --interval 1000 | while IFS= read -r l; do printf '%(%T)T %s\\n' -1 \"$l\"; done"
         stale: 'tegrastats --interval 1000'
-      - name: perf_top          # the 25 busiest processes every 3 s (CPU %, RES)
+      - name: perf_top          # the 25 busiest processes every 3 s (CPU %, RES); costs
+        debug_only: true        # ~7 % of a core: only with debug:=true
         cmd: "while true; do printf '=== %(%T)T\\n' -1; top -b -n1 -o %CPU -w 160 | sed -n '7,32p'; sleep 3; done"
     placeholders:
+      # Debugging scripts off: the run of 2026-12-07 had the RAM full (1.78 of 1.95 GB,
+      # 1 GB in swap) and all four cores at 100 %: stale poses, ssh dropped, spins.
+      # debug:=true at launch turns vision_overlay, forklift_diag and perf_top on.
+      debug_tools: "off"
+      # Camera frames per second (the detectors use 2-5; 15 cost CPU in the camera and in
+      # every image subscriber for nothing).
+      camera_fps: 10
       scan_raw: /laser_scan                 # RPLidar (sllidar_ros2, started by robot_bringup)
       cmd_vel_in: /cmd_vel_in               # through the velocity relay (limits, timeout)
       # The RPLidar is mounted with its 0 deg pointing backwards: laser_joint yaw = 180 deg.
@@ -150,7 +165,7 @@ modes:
       # 15 on rect); its corners are moved into image_rect's pixels with camera_info,
       # and it subscribes to raw only while a box is being read.
       qr_image_topic: /camera/image_raw
-      qr_args: "-p camera_info_topic:=/camera/camera_info -p subscribe_when_enabled:=true"
+      qr_args: "-p camera_info_topic:=/camera/camera_info -p subscribe_when_enabled:=true -p max_rate_hz:=2.0"   # 2 decodes a second while a box is read (5 took ~30 % of a core)
       aruco_config: aruco_localization.yaml # the measured camera mount
       ekf_args: ""
       # TensorRT FP16 engines built ON the Jetson from the .onnx files (same folder):
@@ -227,6 +242,7 @@ stale_process_patterns:
   - 'ekf_localization\.launch\.py'
   - 'robot_description\.launch\.py'
   - 'vision\.launch\.py'
+  - 'lib/main_ros/(camera_direct|robot_description_direct)( |$)'
   - 'lib/main_ros/(camera_node|image_processing)( |$)'
   - 'lib/main_ros_cpp/csi_camera( |$)'
   - 'jetson_bringup_script'
@@ -282,7 +298,8 @@ steps:
   # measure its x, y position there).
   - name: robot_description
     critical: false
-    cmd: "ros2 launch main_ros robot_description.launch.py use_sim_time:={use_sim_time} urdf:={config_dir}/{urdf_file}"
+    # robot_description.launch.py's job without a launch process left running
+    cmd: "ros2 run main_ros robot_description_direct --urdf {config_dir}/{urdf_file} --use-sim-time {use_sim_time}"
     ready:
       - topic: /robot_description
     timeout_s: 20
@@ -353,8 +370,10 @@ steps:
     stage: quality
     modes: [real]
     critical: false
-    # C++ camera (main_ros_cpp csi_camera) at 15 fps; camera_impl:=python for the old nodes
-    cmd: "ros2 launch main_ros vision.launch.py"
+    # C++ camera (main_ros_cpp csi_camera) at camera_fps, started like vision.launch.py
+    # (its tables written first) but with no launch process left running. By hand, or
+    # the Python nodes: ros2 launch main_ros vision.launch.py [camera_impl:=python]
+    cmd: "ros2 run main_ros camera_direct --framerate {camera_fps}"
     ready:
       - message: /camera/camera_info
     timeout_s: 40
@@ -399,6 +418,7 @@ steps:
   # Foxglove: the camera image with every detector's result drawn on it (ArUco, logos,
   # far / near boxes, QR) on /vision/overlay. Draws only while someone watches it.
   - name: vision_overlay
+    when: {debug_tools: "on"}    # real robot: only with debug:=true
     stage: quality
     critical: false
     cmd: "ros2 run main_ros vision_overlay --ros-args -p image_topic:={image_topic} -p max_rate_hz:=15.0 -p use_sim_time:={use_sim_time}"
@@ -487,7 +507,7 @@ steps:
   # kernel's USB messages (disconnects, error -71).
   - name: forklift_diag
     modes: [real]
-    when: {forklift: real}
+    when: {forklift: real, debug_tools: "on"}   # only with debug:=true
     stage: restocking
     cmd: "ros2 run main_ros forklift_diag --socket {forklift_socket} --port {forklift_port}"
     ready:
@@ -519,14 +539,14 @@ steps:
 
   # forklift_operate never searches its zero by itself: it waits for a 0 mm goal (the
   # trial dashboard's 'Cero'). This sends it, the forks go down to the bottom switch
-  # (D3/D5), and the lift height starts on /forklift/current_height_mm.
+  # (D3/D5), and the lift height starts on /forklift/current_height_mm. A job, not a
+  # server: it exits with code 0 once the zero is confirmed (= ready), 1 if it failed.
   - name: forklift_home
     modes: [real]
     when: {forklift: real}
     stage: restocking
+    oneshot: true
     cmd: "ros2 run main_ros forklift_home --attempts 3"
-    ready:
-      - message: /forklift/current_height_mm
     timeout_s: 120
     hint: "The forks must reach the bottom switch D3/D5 (forklift_home.txt says what the lift answered; forklift_diag.txt shows both switches)."
 

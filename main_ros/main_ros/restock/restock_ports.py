@@ -386,6 +386,24 @@ class RestockPorts:
         self._laser_from_tf = True
         self.log(f'restock: LiDAR mount from TF base_link -> {frame}: x {t.x:.3f} '
                  f'y {t.y:.3f} yaw {math.degrees(self.laser_mount[2]):.0f} deg')
+        self._drop_tf_listener()
+
+    def _drop_tf_listener(self):
+        """The mount was the only thing read from TF: stop decoding every /tf message
+        (odometry, SLAM: dozens a second) in the Program Manager's one thread."""
+        listener, self._tf_listener = getattr(self, '_tf_listener', None), None
+        if listener is None:
+            return
+        try:
+            if hasattr(listener, 'unregister'):
+                listener.unregister()
+            else:
+                for name in ('tf_sub', 'tf_static_sub'):
+                    sub = getattr(listener, name, None)
+                    if sub is not None:
+                        self.node.destroy_subscription(sub)
+        except Exception as exc:                  # noqa: BLE001
+            self.log(f'restock: TF listener not closed ({exc})')
 
     def _on_info(self, msg):
         if self.cam is None:

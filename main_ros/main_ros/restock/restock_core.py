@@ -1650,6 +1650,10 @@ class RestockCore:
         st, ph = self.s, self.ph
         if not self._poses_ready(now, 'measuring the box'):
             return
+        # the pose the measurement uses: the robot stands still for the look, so it is
+        # still right afterwards even if the measurement itself took longer than
+        # pose_max_age on a busy Jetson (the odometry callbacks wait for this tick)
+        still = self._odom()
         m = self._measure(ph['stage'])
         if m.get('why') and not ph['extended']:
             # too few frames (a slow or flickering detector): look a bit longer
@@ -1666,7 +1670,7 @@ class RestockCore:
             return
         self._event(m['text'])
         self.dock['line'], self.dock['line_map'] = m['line'], m['line_map']
-        self._dock_decide(ph['stage'])
+        self._dock_decide(ph['stage'], still)
 
     def _measure(self, stage):
         """The face from the frames of this look. A dict with 'line' (odometry frame),
@@ -2284,9 +2288,11 @@ class RestockCore:
         return True
 
     # ── what next after a look ───────────────────────────────────────────
-    def _dock_decide(self, stage):
+    def _dock_decide(self, stage, still=None):
         box, st = self.box, self.s
         odom = self._odom()
+        if odom is None and still is not None:
+            odom = still                  # stood still since the look's own pose
         if odom is None:
             # no pose at all right now (the measurement itself had one): look again
             # rather than drive on nothing

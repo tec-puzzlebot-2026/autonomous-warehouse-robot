@@ -85,7 +85,7 @@ def test_without_a_motion_model_it_is_the_plain_model():
     assert abs(o.theta - 2 * 0.05 * 10 * 0.2 / 0.17) < 1e-6 and abs(o.x) < 1e-9
 
 
-def _steps(mode, odom_source=None, forklift=None):
+def _steps(mode, odom_source=None, forklift=None, debug_tools=None):
     pm = _import('main_ros.control.program_manager')
     o = object.__new__(pm.ProgramManager)
     o.cfg = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))
@@ -95,6 +95,8 @@ def _steps(mode, odom_source=None, forklift=None):
         o.placeholders['odom_source'] = odom_source
     if forklift:
         o.placeholders['forklift'] = forklift
+    if debug_tools:
+        o.placeholders['debug_tools'] = debug_tools
     o.placeholders.update(mode=mode, config_dir='', use_sim_time='false', maps_dir='',
                           mission_dir='', slam_args='', models_dir='', log_dir='')
     return [s.name for s in o._load_steps()]
@@ -129,10 +131,12 @@ def test_the_real_robot_starts_the_lift_and_the_bridge_with_the_real_pick_config
         assert names.index('forklift_controller') < names.index('forklift_operate') \
             < names.index('forklift')
         assert names.index('forklift_support_case') < names.index('forklift')
-        assert names.index('forklift_diag') < names.index('forklift_controller')
+        assert 'forklift_diag' not in names            # a debugging script: debug:=true
         assert names.index('forklift_operate') < names.index('forklift_home') \
             < names.index('forklift')
     assert 'sim_forklift' not in _steps('real') and 'sim_forklift' in _steps('sim')
+    dbg = _steps('real', debug_tools='on')
+    assert dbg.index('forklift_diag') < dbg.index('forklift_controller')
     real = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))['modes']['real']
     assert real['placeholders']['forklift'] == 'real'
     cmd = real['placeholders']['forklift_cmd']
