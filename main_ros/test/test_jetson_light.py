@@ -255,3 +255,38 @@ def test_box_roll_without_odometry_for_pose_wait_s_looks_again():
     c.tick()
     assert entered == [] and c.phase == 'BOX_LOOK' and looks == ['near']
     assert any('no fresh odometry for BOX_ROLL' in e for e in c.events)
+
+
+# ── stuck going into the trailer (run of 2026-12-07: a back wheel caught) ──
+def _dock_core(start, now):
+    import test_restock_real_run3 as R3
+    from types import SimpleNamespace
+    c = R3.bare_core()
+    poses = {'odom': now}
+    c.p.odom_pose = lambda: poses['odom']
+    c.p.send_velocity = lambda v, w: None
+    drives = []
+    c.p.drive_straight = lambda d, **k: drives.append(d) or 'handle'
+    c.ph = {'start': start}
+    c.box = SimpleNamespace(id='box_01')
+    went, held, awaited = [], [], []
+    c._goto = lambda phase, **kw: went.append((phase, kw))
+    c._hold_error = lambda why, phase, **kw: held.append((why, phase))
+    c._await = lambda h, t, ok, fail, what, nav=False: awaited.append((ok, fail, what))
+    return c, went, held, awaited, drives
+
+
+def test_stuck_far_enough_in_the_trailer_sets_the_box_down_there():
+    c, went, held, awaited, drives = _dock_core((0.0, 0.0, 0.0), (0.0, -0.40, 0.0))
+    c._dock_in_failed('into the trailer: timed out', 'soriene', 0.55, 0)
+    assert went and went[0][0] == 'SET_DOWN'
+    assert abs(went[0][1]['dist'] - 0.40) < 1e-9 and went[0][1]['dock'] == 'soriene'
+    assert not held
+
+
+def test_stuck_near_the_entrance_backs_out_before_waiting():
+    c, went, held, awaited, drives = _dock_core((0.0, 0.0, 0.0), (0.10, 0.0, 0.0))
+    c._dock_in_failed('into the trailer: timed out', 'soriene', 0.55, 0)
+    assert not went and drives == [-0.10] and awaited[0][2] == 'out of the trailer'
+    awaited[0][0]()                                   # backed out: now wait (DELIVER_GO)
+    assert held and held[0][1] == 'DELIVER_GO'

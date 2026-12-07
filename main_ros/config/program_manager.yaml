@@ -169,7 +169,7 @@ modes:
       # 15 on rect); its corners are moved into image_rect's pixels with camera_info,
       # and it subscribes to raw only while a box is being read.
       qr_image_topic: /camera/image_raw
-      qr_args: "-p camera_info_topic:=/camera/camera_info -p subscribe_when_enabled:=true -p max_rate_hz:=2.0"   # 2 decodes a second while a box is read (5 took ~30 % of a core)
+      qr_args: "-p camera_info_topic:=/camera/camera_info -p subscribe_when_enabled:=true -p max_rate_hz:=2.0 -p opencv_fallback:=false"   # 2 decodes a second while a box is read (5 took ~30 % of a core)
       aruco_config: aruco_localization.yaml # the measured camera mount
       ekf_args: ""
       # TensorRT FP16 engines built ON the Jetson from the .onnx files (same folder):

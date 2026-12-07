@@ -41,6 +41,7 @@ import time
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
+from rclpy.serialization import deserialize_message
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Bool, String
@@ -67,6 +68,9 @@ class QrReaderNode(Node):
         topic = p('image_topic', '/camera/image_raw').value
         info_topic = p('camera_info_topic', '').value
         self.on_demand = bool(p('subscribe_when_enabled', False).value)
+        # false (Jetson): when zxing / zbar read nothing, do not try OpenCV's detectors
+        # as well (they took the reader to ~95 % of a core on the Nano)
+        self.opencv_fallback = bool(p('opencv_fallback', True).value)
         table = p('companies_file', '').value
         self.companies = None
         if table != 'none':
@@ -103,7 +107,10 @@ class QrReaderNode(Node):
 
     def _subscribe(self, on):
         if on and self.image_sub is None:
-            self.image_sub = self.create_subscription(Image, self.topic, self.on_image, self.qos)
+            # raw: a frame is deserialized only when it is due (max_rate_hz), not every
+            # camera frame
+            self.image_sub = self.create_subscription(Image, self.topic, self.on_raw,
+                                                      self.qos, raw=True)
         elif not on and self.image_sub is not None:
             self.destroy_subscription(self.image_sub)
             self.image_sub = None
@@ -121,13 +128,24 @@ class QrReaderNode(Node):
                 self._subscribe(self.enabled)
             self.get_logger().info('enabled' if self.enabled else 'disabled')
 
-    def on_image(self, msg):
+    def _frame_due(self):
         if not self.enabled:
-            return
+            return False
         now = time.monotonic()
         if self.min_period and now - self.last_t < self.min_period:
-            return
+            return False
         self.last_t = now
+        return True
+
+    def on_raw(self, raw):
+        if self._frame_due():
+            self._process(deserialize_message(raw, Image))
+
+    def on_image(self, msg):
+        if self._frame_due():
+            self._process(msg)
+
+    def _process(self, msg):
         try:
             frame = image_to_bgr(msg)
         except ValueError as e:
@@ -137,7 +155,8 @@ class QrReaderNode(Node):
             self.get_logger().warn('waiting for camera_info before reporting QR corners',
                                    throttle_duration_sec=5.0)
             return
-        codes = decode_qr(frame, self.detector, self.upscale, self.known, self.companies)
+        codes = decode_qr(frame, self.detector, self.upscale, self.known, self.companies,
+                          opencv_fallback=self.opencv_fallback)
         located = [c['corners'] for c in codes] or locate_qr(frame, self.detector)
         if self.rectify is not None:
             for c in codes:

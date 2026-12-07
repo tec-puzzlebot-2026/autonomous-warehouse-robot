@@ -322,8 +322,12 @@ class RestockPorts:
         node.create_subscription(String, t['ekf_status'], self._on_ekf_status, 10)
         self.odom = None
         node.create_subscription(Odometry, t['odom'], self._on_odom, qos_profile_sensor_data)
-        self.scan = None
-        node.create_subscription(LaserScan, t['scan'], self._on_scan, qos_profile_sensor_data)
+        # The scan arrives as bytes and is decoded only when the docking asks for it
+        # (scan_points, scan_ahead, ...): not ~10 LaserScans a second in this node's
+        # one Python thread (the Program Manager) for nothing.
+        self._scan_raw = self._scan_msg = self._scan_of = None
+        node.create_subscription(LaserScan, t['scan'], self._on_scan_raw,
+                                 qos_profile_sensor_data, raw=True)
         node.create_subscription(CameraInfo, t['camera_info'], self._on_info, 5)
 
         self.want = {s: False for s in STREAMS}
@@ -368,11 +372,35 @@ class RestockPorts:
         self.odom = (p.position.x, p.position.y, yaw_of(p.orientation))
         self.odom_t = self.clock()
 
+    def _on_scan_raw(self, raw):
+        self._scan_raw = raw
+        self.scan_t = self.clock()
+        if not self._laser_from_tf and self._tf_buffer is not None:
+            msg = self.scan                       # decoded until the mount is known
+            if msg is not None and msg.header.frame_id:
+                self._mount_from_tf(msg.header.frame_id)
+
     def _on_scan(self, msg):
+        """A decoded scan (tests, callers that have one)."""
         self.scan = msg
         self.scan_t = self.clock()
-        if not self._laser_from_tf and self._tf_buffer is not None and msg.header.frame_id:
-            self._mount_from_tf(msg.header.frame_id)
+
+    @property
+    def scan(self):
+        """The latest LaserScan, decoded once per new scan, or None."""
+        raw = getattr(self, '_scan_raw', None)
+        if raw is None:
+            return None
+        if self._scan_of is not raw:
+            from rclpy.serialization import deserialize_message
+            self._scan_msg = deserialize_message(raw, LaserScan)
+            self._scan_of = raw
+        return self._scan_msg
+
+    @scan.setter
+    def scan(self, msg):
+        """A decoded scan (or None) set directly (tests)."""
+        self._scan_raw = self._scan_msg = self._scan_of = msg
 
     def _mount_from_tf(self, frame):
         """laser_mount (x, y, yaw) from TF base_link -> frame, once it is there."""

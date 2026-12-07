@@ -145,8 +145,8 @@ def test_the_trial_keeps_its_own_path():
 def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():
     """pick_back no longer measures the face: from Phase 4's hand-off (fork tips
     dock_handoff_gap from the face) it drives fixed_pallet_gap_m + insertion_depth_m.
-    The forks must end inside the pallet (4 to 10 cm), and the drive is 18 cm
-    (10.5 + 7.5) as set on the real arena."""
+    The forks must end inside the pallet (4 to 10 cm), and the drive is 18.5 cm
+    (11 + 7.5) as set on the real arena."""
     import yaml
     from main_ros.manipulation.control_forklift.pick_geometry import PickConfig
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config')
@@ -154,6 +154,6 @@ def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():
     restock = yaml.safe_load(open(os.path.join(here, 'restock.yaml')))['restock']
     drive = cfg.fixed_pallet_gap_m + cfg.insertion_depth_m
     inside = drive - restock['dock_handoff_gap']
-    assert abs(drive - 0.18) < 1e-6 and 0.04 <= inside <= 0.10
+    assert abs(drive - 0.185) < 1e-6 and 0.04 <= inside <= 0.10
     assert abs(restock['robot_front_x'] - cfg.fork_reach_m) < 0.005
     assert all(v == 50.0 for v in cfg.camera_case_lift_travel_mm.values())

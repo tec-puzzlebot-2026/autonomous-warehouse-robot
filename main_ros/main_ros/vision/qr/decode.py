@@ -164,7 +164,7 @@ def make_detectors():
 
 
 def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_retry=True,
-              retry_upscale=2.0):
+              retry_upscale=2.0, opencv_fallback=True):
     """All QR codes in a BGR frame -> [{'text', 'raw', 'corners'}] in frame pixels.
 
     raw: what the QR says. text: its company when `companies` is given (codes not in
@@ -188,6 +188,10 @@ def decode_qr(frame, detector, upscale=1.0, known=(), companies=None, contrast_r
         if zxingcpp is None else [])
     if found:
         return _report(found, 1.0, companies, known)
+    if not opencv_fallback and (zxingcpp is not None or pyzbar is not None):
+        # zxing / zbar read nothing: OpenCV's detectors (up to 16 tries per frame, and
+        # the Jetson's OpenCV 4.2 without QUIRC never decodes anyway) are skipped
+        return []
     # Each detector, at the given scale, then contrast-equalized, then enlarged (a
     # small code's modules are only 2-3 px wide: twice the size decodes much better).
     # (not for a big image: a 1920 px frame is already sharp enough, and twice that is

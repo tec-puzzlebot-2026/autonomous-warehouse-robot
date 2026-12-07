@@ -324,6 +324,10 @@ class RestockSettings:
     nav_timeout_s: float = 120.0
     align_timeout_s: float = 45.0
     drive_timeout_s: float = 20.0
+    # Into a trailer that stalls (a wheel caught on the trailer): having driven at least
+    # this share of the way in, the box is set down where the robot is; less, it backs
+    # out the way it came and waits at the entrance (Sendero has no path from inside).
+    dock_in_set_down_frac: float = 0.5
     pick_timeout_s: float = 120.0
     set_down_timeout_s: float = 90.0
     # Localization.
@@ -3211,12 +3215,40 @@ class RestockCore:
         self.ph['dock'] = dock
         self.detail = f'{self.box.id}: driving {100 * dist:.0f} cm into the {dock} trailer'
         line = self.world.docks[dock].entrance if self.s.dock_in_line else None
+        self.ph['start'] = self._odom()
         self._await(self.p.drive_straight(dist, centered=True, line=line),
                     self.s.drive_timeout_s,
                     lambda: self._goto('SET_DOWN', where='dock', dock=dock, dist=dist,
                                        tries=tries),
-                    lambda r: self._hold_error(f'{self.box.id}: {r}', 'DELIVER_GO', dock=dock),
+                    lambda r: self._dock_in_failed(r, dock, dist, tries),
                     'into the trailer')
+
+    def _dock_in_failed(self, reason, dock, dist, tries):
+        """The drive into the trailer stopped short (timed out, stuck). Far enough in:
+        set the box down there. Else back out to the entrance and wait for the operator
+        (DELIVER_GO from inside the trailer finds no path: run of 2026-12-07)."""
+        box = self.box
+        self.p.send_velocity(0.0, 0.0)
+        start, now = self.ph.get('start'), self._odom()
+        done = (math.hypot(now[0] - start[0], now[1] - start[1])
+                if start is not None and now is not None else 0.0)
+        done = min(done, dist)
+        if dist > 0 and done >= self.s.dock_in_set_down_frac * dist:
+            self._event(f'{box.id}: {reason} after {100 * done:.0f} of {100 * dist:.0f} cm '
+                        f'into the {dock} trailer: setting the box down here')
+            self._goto('SET_DOWN', where='dock', dock=dock, dist=done, tries=tries)
+            return
+        self._event(f'{box.id}: {reason} after {100 * done:.0f} of {100 * dist:.0f} cm: '
+                    'backing out to the entrance')
+
+        def hold(r=None):
+            self._hold_error(f'{box.id}: {reason}' + (f'; backing out: {r}' if r else ''),
+                             'DELIVER_GO', dock=dock)
+        if done < 0.01:
+            hold()
+            return
+        self._await(self.p.drive_straight(-done), self.s.drive_timeout_s, hold, hold,
+                    'out of the trailer')
 
     def _enter_SET_DOWN(self, where='dock', dock=None, dist=0.0, tries=0, spot=None):
         box = self.box
