@@ -2746,6 +2746,18 @@ class RestockCore:
     def _pick_failed(self, reason):
         box = self.box
         self._event(f'{box.id}: {reason}')
+        # A pick can fail with the forks already under the box and partly raised (the
+        # lift stalls under the load): lower them first (SetDownBox: forks to 0 mm), so
+        # backing off does not drag the box, then go on as before.
+        self.detail = f'{box.id}: pick failed: lowering the forks before backing off'
+        self._await(self.p.set_down(box.id, 'pick_failed'), self.s.set_down_timeout_s,
+                    lambda: self._after_pick_failed(),
+                    lambda r: (self._event(f'{box.id}: lowering the forks: {r}'),
+                               self._after_pick_failed()),
+                    'lower the forks')
+
+    def _after_pick_failed(self):
+        box = self.box
         if self._vision_mode() and self.dock.get('line') is not None:
             # back to the pre-pose along the face line, measure again, roll in again
             odom = self._odom()

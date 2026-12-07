@@ -226,6 +226,8 @@ class SimPorts:
             self.set_down_fail -= 1
             return Handle(self, 1.0, False, 'injected failure')
         b = self.carried
+        if b is None:                               # forks down with nothing on them
+            return Handle(self, 1.0)
 
         def drop():
             d = self.front_x + 0.02 + self.spec.depth / 2
