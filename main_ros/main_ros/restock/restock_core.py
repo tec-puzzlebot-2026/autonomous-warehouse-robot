@@ -2089,6 +2089,21 @@ class RestockCore:
         parts = [f"{d['cands']} box outlines"]
         if d['unfit']:
             parts.append(f"{d['unfit']} with no plausible face")
+            bad = d.get('bad') or []
+
+            def med(i):
+                v = [b[i] for b in bad if b[i] is not None]
+                return float(np.median(v)) if v else None
+            if bad:
+                r, top, bot, hpx = med(0), med(1), med(2), med(3)
+                parts.append(
+                    'their median: ' + ', '.join(t for t in (
+                        None if r is None else f'{r:.2f}x the height a box should have',
+                        None if top is None else f'top edge {top:+.0f} px',
+                        None if bot is None else f'bottom edge {bot:+.0f} px',
+                        None if hpx is None else f'{hpx:.0f} px tall') if t))
+            else:
+                parts.append('no fit at all (cut by the image side or too narrow)')
         if d['gated']:
             parts.append(f"{d['gated']} outside the spotted band")
         if d['errs']:
@@ -2111,13 +2126,18 @@ class RestockCore:
             for c in self._candidates(d, frame):
                 diag['cands'] += 1
                 f = None
+                bad = None
                 for n in (n0,) + tuple(normals):
                     f = BD.fit_face(cam, c['box'], frame, self.spec, z, n)
                     if f is not None and BD.plausible(f):
                         break
+                    bad = f if f is not None else bad
                     f = None
                 if f is None:
                     diag['unfit'] += 1        # no plausible box face for this outline
+                    if bad is not None:       # why: its height and edges against the box's
+                        diag.setdefault('bad', []).append(
+                            (bad.height_ratio, bad.top_err, bad.bottom_err, bad.seen_h))
                     continue
                 ctr = BD.box_center(f, self.spec.depth)
                 if gate is not None and not gate(ctr):
