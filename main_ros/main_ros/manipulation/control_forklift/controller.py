@@ -344,9 +344,32 @@ class Controller:
             path.unlink(missing_ok=True)
 
     def _serial_loop(self) -> None:
+        # Diagnostics while the FPGA's first session is missing: every 5 s how many raw
+        # bytes came in (0 = the Jetson receives nothing at all), and, after 8 s of
+        # silence, the port is closed and opened again (up to 5 times).
+        window_at, window_bytes, silent_since, reopens = time.monotonic(), 0, time.monotonic(), 0
         while self.running:
             try:
                 self.tick()
+                now = time.monotonic()
+                got = getattr(self.link, "rx_bytes", None)
+                if got is not None and not self.initialized:
+                    if got > window_bytes:
+                        silent_since = now
+                    if now - window_at >= 5.0:
+                        tail = getattr(self.link, "rx_tail", b"")[-40:]
+                        print(f"FPGA sin sesión: {got - window_bytes} bytes en 5 s "
+                              f"(total {got}); últimos: {tail!r}", flush=True)
+                        window_at, window_bytes = now, got
+                    if (now - silent_since > 8.0 and reopens < 5
+                            and hasattr(self.link, "reopen")):
+                        reopens += 1
+                        print(f"FPGA muda 8 s: reabriendo {self.link.port} "
+                              f"(intento {reopens}/5)", flush=True)
+                        with self.tx_lock:
+                            self.link.reopen()
+                        silent_since = window_at = time.monotonic()
+                        window_bytes = self.link.rx_bytes
             except Exception as exc:
                 print(f"Error UART/JSON: {exc}", flush=True)
                 self.running = False

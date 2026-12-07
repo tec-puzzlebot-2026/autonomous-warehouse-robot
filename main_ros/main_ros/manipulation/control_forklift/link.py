@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import os
+import time
 
 import serial
 from .protocol import IRReading, Parser, Position, Session, Status
@@ -42,15 +43,32 @@ def resolve_port(port: str = DEFAULT_PORT) -> str:
 
 class MotorLink:
     def __init__(self, port: str = DEFAULT_PORT) -> None:
-        port = resolve_port(port)
-        self.serial = serial.Serial(port, 115200, timeout=0, write_timeout=0.2, exclusive=True)
+        self.port = resolve_port(port)
+        self.serial = serial.Serial(self.port, 115200, timeout=0, write_timeout=0.2, exclusive=True)
         self.parser = Parser()
+        self.rx_bytes = 0            # diagnostics: raw bytes received, and the last ones
+        self.rx_tail = b""
 
     def send(self, frame: bytes) -> None:
         self.serial.write(frame)
 
     def poll(self) -> list[Status | Position | Session | IRReading]:
-        return self.parser.feed(self.serial.read(self.serial.in_waiting or 1))
+        data = self.serial.read(self.serial.in_waiting or 1)
+        if data:
+            self.rx_bytes += len(data)
+            self.rx_tail = (self.rx_tail + data)[-60:]
+        return self.parser.feed(data)
+
+    def reopen(self) -> None:
+        """Close and open the UART again (a silent FTDI / BL702 link after start-up)."""
+        try:
+            self.serial.close()
+        except serial.SerialException:
+            pass
+        time.sleep(0.5)
+        self.port = resolve_port(self.port)
+        self.serial = serial.Serial(self.port, 115200, timeout=0, write_timeout=0.2, exclusive=True)
+        self.parser = Parser()
 
     def close(self) -> None:
         try:

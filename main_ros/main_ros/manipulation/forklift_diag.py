@@ -10,7 +10,8 @@ forklift_diag); its output lands in <run log dir>/forklift_diag.txt. It records:
 * the controller's own view every second (its socket: telemetry from the FPGA, the
   session handshake, the calibration, whether forklift_operate holds it), logged when
   it changes;
-* whether the Tang's serial device exists (USB present / gone), logged when it changes;
+* whether the Tang's serial device exists (USB present / gone), and which processes
+  have it open (only the controller should), logged when it changes;
 * the kernel's USB messages (disconnects, error -71, over-current) as they happen, when
   this user may read the kernel log (else one line saying how to allow it).
 
@@ -61,6 +62,30 @@ def controller_view(path, timeout=0.5):
         return f'socket error: {exc}'
 
 
+def tty_holders(path):
+    """'pid command' of every process with the serial device open (a second reader
+    steals the FPGA's bytes from the controller)."""
+    try:
+        target = os.path.realpath(path)
+    except OSError:
+        return []
+    found = []
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        fd_dir = f'/proc/{pid}/fd'
+        try:
+            for fd in os.listdir(fd_dir):
+                if os.path.realpath(os.path.join(fd_dir, fd)) == target:
+                    with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                        cmd = f.read().replace(b'\0', b' ').decode(errors='replace').strip()
+                    found.append(f'{pid} {cmd[:100]}')
+                    break
+        except OSError:
+            continue
+    return sorted(found)
+
+
 class ForkliftDiag(Node):
     def __init__(self, sock, port, period):
         super().__init__('forklift_diag')
@@ -72,6 +97,7 @@ class ForkliftDiag(Node):
         self.height_reported = False
         self.view = None
         self.usb = None
+        self.holders = None
         for topic in STRING_TOPICS:
             self.create_subscription(String, topic,
                                      lambda m, t=topic: self.on_string(t, m.data), 10)
@@ -106,6 +132,12 @@ class ForkliftDiag(Node):
         if view != self.view:
             self.say('controller: ' + view)
             self.view = view
+        self.ticks = getattr(self, 'ticks', 0) + 1
+        holders = tty_holders(self.port) if self.ticks % 5 == 1 else self.holders
+        if holders != self.holders:
+            self.say(f'Tang serial open by {len(holders)} process(es): '
+                     + ('; '.join(holders) if holders else '-'))
+            self.holders = holders
         usb = os.path.exists(self.port)
         if usb != self.usb:
             target = os.path.realpath(self.port) if usb else '-'
