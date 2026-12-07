@@ -1,12 +1,9 @@
-"""Standalone physical box trial: measure, pick, return, deposit and retreat.
+"""Three-case forklift trial controlled through /forklift/trial/command.
 
-Run the camera, forklift_bridge and control_forklift operar first. This node
-uses the tested PickBox bridge for insertion, lift and odometry-checked return.
-After SetDownBox succeeds, it drives a short odometry-checked retreat to remove
-the forks from beneath the box.
-By default it only measures. --execute additionally accepts a single
-"Ready Pick Up" on /forklift/trial/command after a complete, recent observation.
-The real classical-face mode reads rectified camera frames without the neural detector.
+With --execute, the node waits for PICK after a recent visual case, inserts
+using the fixed fork-tip gap and odometry, lifts, returns and waits for DROP.
+After deposit, it backs the forks out under odometry control. STOP cancels
+active motion and RESET rearms after a completed attempt.
 """
 
 import argparse
@@ -572,8 +569,13 @@ class RealPickTrial(Node):
         self.get_logger().info(f'{stage}: {detail}')
 
     def on_command(self, msg):
-        command = msg.data.strip()
-        if command == 'Drop Down':
+        command = msg.data.strip().upper()
+        if command == 'RESET':
+            problem = self.rearm()
+            if problem is not None:
+                self.publish(self.stage, 'RESET bloqueado: ' + problem)
+            return
+        if command in ('DROP', 'DROP DOWN'):
             self.begin_drop()
             return
         if command == 'STOP' and self.drop_state in ('LOWERING', 'BACKING', 'SETTLING'):
@@ -582,7 +584,10 @@ class RealPickTrial(Node):
         if command == 'STOP' and self.stage == 'PICKING':
             self.cancel()
             return
-        if command != 'Ready Pick Up' or not self.execute or self.stage != 'READY':
+        if command not in ('PICK', 'READY PICK UP'):
+            return
+        if not self.execute or self.stage != 'READY':
+            self.publish(self.stage, f'PICK bloqueado: estado {self.stage}')
             return
         if self.classical:
             self.pick_pending_at = time.monotonic()
@@ -690,7 +695,7 @@ class RealPickTrial(Node):
             state = ('toma completada, carga sin verificar' if
                      self.cfg.camera_case_heights_mm is not None else 'caja tomada')
             self.publish('RETURNED', f'{state}; regreso: {distance*100:.1f} cm, '
-                         f'{math.degrees(heading):.1f} grados; pulsa 0 para depositar')
+                         f'{math.degrees(heading):.1f} grados; envía DROP para depositar')
         except Exception as exc:
             self.publish('ERROR', str(exc))
 
@@ -769,7 +774,7 @@ class RealPickTrial(Node):
     def begin_drop(self):
         problem = self.drop_blocker()
         if problem is not None:
-            self.last_detail = '0 bloqueada: ' + problem
+            self.last_detail = 'DROP bloqueado: ' + problem
             self.publish(self.stage, self.last_detail)
             return
         if self.drop_state in ('BACK_PENDING', 'BACK_FAILED'):
@@ -818,7 +823,7 @@ class RealPickTrial(Node):
             self.drop_backed_m = 0.0
             if self.drop_cancel_requested:
                 self.drop_state = 'BACK_FAILED'
-                self.publish('DROP_BACK_FAILED', 'Caja en piso; retroceso cancelado; pulsa 0 para salir')
+                self.publish('DROP_BACK_FAILED', 'Caja en piso; retroceso cancelado; envía DROP para salir')
                 return
             self.drop_phase = 'caja en piso; iniciando retroceso'
             self.publish('DROP_BACKING', 'Caja en piso; separando horquillas 20 cm')
@@ -850,7 +855,7 @@ class RealPickTrial(Node):
         self.drop_state = 'BACK_FAILED'
         self.drop_phase = reason
         self.publish('DROP_BACK_FAILED', 'Caja en piso; retroceso detenido: ' + reason +
-                     '; pulsa 0 para reintentar')
+                     '; envía DROP para reintentar')
 
     def advance_drop_back(self):
         """Back away at the configured trial speed using wheel odometry."""
@@ -915,7 +920,7 @@ class RealPickTrial(Node):
         """Resume continuous observation after a completed attempt, by operator request."""
         if self.has_box or self.drop_state in ('LOWERING', 'BACKING', 'SETTLING',
                                                 'BACK_PENDING', 'BACK_FAILED'):
-            return 'caja a bordo o retroceso de depósito pendiente; usa 0'
+            return 'caja a bordo o retroceso de depósito pendiente; envía DROP'
         if self.stage not in ('ERROR', 'RETURNED', 'DROPPED'):
             return 'espera que termine la toma'
         if self.result_future is not None and not self.result_future.done():
@@ -959,9 +964,9 @@ class RealPickTrial(Node):
 def main(argv=None):
     cli = sys.argv if argv is None else ['real_pick_trial', *argv]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--config', required=True, help='pick_real.json instalado en main_ros')
+    parser.add_argument('--config', required=True, help='pick JSON instalado en main_ros (config/forklift)')
     parser.add_argument('--floor-z-mm', type=float, help='Referencia antigua; ignorada con cara clásica')
-    parser.add_argument('--execute', action='store_true', help='Permite Ready Pick Up tras validar la medición')
+    parser.add_argument('--execute', action='store_true', help='Permite PICK tras validar el caso')
     parser.add_argument('--auto-face', action='store_true',
                         help='Modo clásico anterior; el modo de tres casos usa /forklift/support_case')
     parser.add_argument('--detector-image-topic', default='/camera/image_rect',
