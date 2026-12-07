@@ -86,6 +86,9 @@ class ForkliftBridge(Node):
         self.pick_timeout = float(p('pick_timeout_s', 240.0).value)
         self.set_down_timeout = float(p('set_down_timeout_s', 30.0).value)
         self.set_down_ok_mm = float(p('set_down_ok_mm', 8.0).value)
+        # first a height goal this low (taken at any time), then set_down_height_mm
+        self.set_down_approach_mm = float(p('set_down_approach_mm', 3.0).value)
+        self.switch_retry_s = float(p('set_down_switch_retry_s', 4.0).value)
         self.case_wait = float(p('case_wait_s', 8.0).value)
         with open(self.cfg_file) as f:
             self.pick_cfg = json.load(f)
@@ -381,6 +384,11 @@ class ForkliftBridge(Node):
         return result
 
     def lower(self, goal_handle):
+        """Forks down: first to set_down_approach_mm (a height goal, which
+        forklift_operate takes at any time), then to set_down_mm (0: the bottom switch,
+        which it only takes with fresh D3/D5 telemetry; refused it answers
+        "WAIT_SWITCH_DATA", run of 2026-12-07, and the box stayed up). Done when the 0 mm
+        goal arrives, or when the forks read set_down_ok_mm or lower for 1 s."""
         # Created only now: pick_back refuses to run while the lift topic has another
         # publisher, so the bridge does not keep one.
         pub = self.create_publisher(Float64, 'forklift/target_height_mm', 10)
@@ -390,49 +398,69 @@ class ForkliftBridge(Node):
                 time.sleep(0.05)
             if pub.get_subscription_count() == 0:
                 return False, 'no lift node (forklift_operate / sim_forklift)', False
-            self.status['lift'], self.status['lift_ack'] = '', False
-            pub.publish(Float64(data=self.set_down_mm))
-            sent = last_pub = time.monotonic()
-            low_since = None
-            self.feedback(goal_handle, SetDownBox, f'lowering to {self.set_down_mm:.0f} mm')
-            while True:
+            approach = float(getattr(self, 'set_down_approach_mm', 0.0) or 0.0)
+            goals = [approach, self.set_down_mm] if approach > self.set_down_mm \
+                else [self.set_down_mm]
+            deadline = time.monotonic() + self.set_down_timeout
+            for i, goal in enumerate(goals):
+                ok, reason, canceled = self.lower_to(goal_handle, pub, goal,
+                                                     last=i == len(goals) - 1,
+                                                     deadline=deadline)
+                if not ok:
+                    return ok, reason, canceled
+            self.feedback(goal_handle, SetDownBox, 'forks down; the box settles')
+            t_end = self.now_s() + self.set_down_settle
+            while self.now_s() < t_end:
                 if goal_handle.is_cancel_requested:
                     return False, 'canceled', True
-                state, acked = self.status['lift'], self.status['lift_ack']
-                now = time.monotonic()
-                if not acked and now - last_pub > 3.0:
-                    pub.publish(Float64(data=self.set_down_mm))   # not taken: once more
-                    last_pub = now
-                low = self.low_height()
-                low_since = (low_since or now) if low is not None else None
-                if acked and state.startswith('FAULT'):
-                    return False, 'lift: ' + state, False
-                if acked and state.startswith('GOAL_NOT_REACHED') and low is None:
-                    return False, 'lift: ' + state, False
-                if (acked and state == 'ARRIVED') or \
-                        (low_since is not None and now - low_since >= 1.0):
-                    if state != 'ARRIVED':
-                        self.get_logger().info(
-                            f'SetDownBox: forks down at {low:.1f} mm (lift state "{state}" '
-                            f'without ARRIVED): the box is set down')
-                    self.feedback(goal_handle, SetDownBox, 'forks down; the box settles')
-                    t_end = self.now_s() + self.set_down_settle
-                    while self.now_s() < t_end:
-                        if goal_handle.is_cancel_requested:
-                            return False, 'canceled', True
-                        time.sleep(0.05)
-                    self.feedback(goal_handle, SetDownBox, 'box on the floor')
-                    return True, '', False
-                if time.monotonic() - sent > self.set_down_timeout:
-                    h = getattr(self, 'height', (None, 0.0))[0]
-                    return False, (f'lift did not arrive in {self.set_down_timeout:.0f} s '
-                                   f'(state "{state or "-"}", goal '
-                                   f'{"taken" if acked else "never taken"}, height '
-                                   f'{"-" if h is None else f"{h:.1f} mm"})'), False
                 time.sleep(0.05)
+            self.feedback(goal_handle, SetDownBox, 'box on the floor')
+            return True, '', False
         finally:
             self.destroy_publisher(pub)
 
+    def lower_to(self, goal_handle, pub, goal_mm, last, deadline):
+        """One lift goal of the set-down: (ok, reason, canceled)."""
+        self.status['lift'], self.status['lift_ack'] = '', False
+        pub.publish(Float64(data=goal_mm))
+        t_start = last_pub = time.monotonic()
+        low_since = None
+        self.feedback(goal_handle, SetDownBox, f'lowering to {goal_mm:.0f} mm')
+        while True:
+            if goal_handle.is_cancel_requested:
+                return False, 'canceled', True
+            state, acked = self.status['lift'], self.status['lift_ack']
+            now = time.monotonic()
+            if not acked and now - last_pub > 1.0:
+                # not taken (WAIT_SWITCH_DATA: no fresh D3/D5, or still settling): again
+                pub.publish(Float64(data=goal_mm))
+                last_pub = now
+            low = self.low_height()
+            low_since = (low_since or now) if low is not None else None
+            if acked and state.startswith('FAULT'):
+                return False, 'lift: ' + state, False
+            if acked and state.startswith('GOAL_NOT_REACHED') and low is None:
+                return False, 'lift: ' + state, False
+            if acked and state == 'ARRIVED':
+                time.sleep(0.3)                     # forklift_operate free for the next goal
+                return True, '', False
+            # the 0 mm goal refused again and again (stale D3/D5) with the forks at the
+            # bottom already: after switch_retry_s of tries, down is down
+            if low_since is not None and now - low_since >= 1.0 and \
+                    (acked or (last and now - t_start >= self.switch_retry_s)):
+                if last:
+                    self.get_logger().info(
+                        f'SetDownBox: forks down at {low:.1f} mm (lift state '
+                        f'"{state or "-"}", no ARRIVED of the {goal_mm:.0f} mm goal): '
+                        'the box is set down')
+                return True, '', False
+            if now > deadline:
+                h = getattr(self, 'height', (None, 0.0))[0]
+                return False, (f'lift did not arrive in {self.set_down_timeout:.0f} s '
+                               f'({goal_mm:.0f} mm goal {"taken" if acked else "never taken"}, '
+                               f'state "{state or "-"}", height '
+                               f'{"-" if h is None else f"{h:.1f} mm"})'), False
+            time.sleep(0.05)
 
 def main(args=None):
     rclpy.init(args=args)

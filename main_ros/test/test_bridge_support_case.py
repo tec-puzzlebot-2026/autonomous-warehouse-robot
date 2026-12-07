@@ -169,38 +169,62 @@ def test_a_lift_in_fault_fails_the_pick_at_once():
     assert not res.success and 'FAULT' in res.reason and b.calls == []
 
 
-def _lowering_bridge(height, state=''):
+def _lowering_bridge(height, refuse_zero=False, move=True):
+    """A bridge on a fake lift: goals > 0 are taken (GOAL_SENT, then the forks move to
+    the goal and ARRIVED); a 0 mm goal is refused with WAIT_SWITCH_DATA when
+    refuse_zero (no fresh D3/D5, run of 2026-12-07), else taken like the others."""
+    import threading
     b = _bridge('PISO')
-    pub = types.SimpleNamespace(get_subscription_count=lambda: 1, publish=lambda m: None)
+    _import_bridge().Float64 = lambda data=0.0: types.SimpleNamespace(data=data)
+    lift = {'h': height, 'sent': []}
+
+    def publish(msg):
+        lift['sent'].append(msg.data)
+        if msg.data == 0.0 and refuse_zero:
+            b.on_lift_state(types.SimpleNamespace(data='WAIT_SWITCH_DATA: esperando D3/D5 recientes'))
+            return
+        b.on_lift_state(types.SimpleNamespace(data=f'GOAL_SENT {msg.data:.2f} mm'))
+        if move:
+            lift['h'] = msg.data + 1.0
+            b.on_lift_state(types.SimpleNamespace(data='ARRIVED'))
+    pub = types.SimpleNamespace(get_subscription_count=lambda: 1, publish=publish)
     b.create_publisher = lambda *a, **k: pub
     b.destroy_publisher = lambda p: None
     b.feedback = lambda *a: None
+    b.get_logger = lambda: types.SimpleNamespace(info=lambda *_: None)
     b.now_s = time.monotonic
-    b.set_down_mm, b.set_down_settle, b.set_down_timeout, b.set_down_ok_mm = 0.0, 0.0, 2.5, 8.0
-    b.status = {'lift': state, 'lift_ack': False}
+    b.set_down_mm, b.set_down_settle, b.set_down_timeout = 0.0, 0.0, 8.0
+    b.set_down_ok_mm, b.set_down_approach_mm, b.switch_retry_s = 8.0, 3.0, 1.5
+    b.status = {'lift': '', 'lift_ack': False}
     b.height = (height, time.monotonic())
-    gh = types.SimpleNamespace(is_cancel_requested=False)
 
     def keep_fresh():                       # forklift_operate keeps publishing the height
         while not getattr(b, '_stop', False):
-            b.height = (height, time.monotonic())
+            b.height = (lift['h'], time.monotonic())
             time.sleep(0.05)
-    import threading
     threading.Thread(target=keep_fresh, daemon=True).start()
-    return b, gh
+    return b, types.SimpleNamespace(is_cancel_requested=False), lift
 
 
-def test_set_down_ends_when_the_forks_are_down_even_without_arrived():
-    """Run of 2026-12-07 (walnut): the 0 mm goal never reported ARRIVED (the box on the
-    trailer floor), SetDownBox timed out twice. Forks at the bottom = set down."""
-    b, gh = _lowering_bridge(1.2)
+def test_set_down_goes_to_3_mm_then_the_bottom_switch():
+    b, gh, lift = _lowering_bridge(46.8)
     ok, reason, canceled = b.lower(gh)
     b._stop = True
-    assert ok and not canceled
+    assert ok and lift['sent'][:2] == [3.0, 0.0]
 
 
-def test_set_down_still_times_out_with_the_forks_up_and_says_why():
-    b, gh = _lowering_bridge(45.0)
+def test_set_down_ends_at_the_bottom_when_the_zero_goal_is_refused():
+    """The run of 2026-12-07: the 0 mm goal answered WAIT_SWITCH_DATA and the box stayed
+    up. Now the 3 mm goal brings the forks down first; down is down."""
+    b, gh, lift = _lowering_bridge(46.8, refuse_zero=True)
+    ok, reason, canceled = b.lower(gh)
+    b._stop = True
+    assert ok and lift['h'] <= 8.0 and lift['sent'].count(0.0) >= 2
+
+
+def test_set_down_still_fails_with_the_forks_up_and_says_why():
+    b, gh, lift = _lowering_bridge(45.0, move=False)
+    b.set_down_timeout = 2.0
     ok, reason, _ = b.lower(gh)
     b._stop = True
-    assert not ok and 'never taken' in reason and '45.0 mm' in reason
+    assert not ok and '45.0 mm' in reason
