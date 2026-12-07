@@ -569,7 +569,7 @@ class ProgramManager(Node):
             topics.setdefault('scan', self.placeholders.get('scan_raw', '/laser_scan'))
             ports['topics'] = topics
             motion = dict(ports.get('motion', {}) or {})
-            for key in ('turn_min_speed', 'drive_min_speed'):  # per mode (the sim base)
+            for key in ('turn_min_speed', 'turn_min_max', 'drive_min_speed'):  # per mode
                 if self.placeholders.get(key):
                     motion[key] = float(self.placeholders[key])
             ports['motion'] = motion

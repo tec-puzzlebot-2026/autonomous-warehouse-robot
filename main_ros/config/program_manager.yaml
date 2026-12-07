@@ -99,6 +99,9 @@ modes:
       cmd_vel_in: /cmd_vel_in               # through the velocity relay (limits, timeout)
       # The RPLidar is mounted with its 0 deg pointing backwards: laser_joint yaw = 180 deg.
       urdf_file: puzzlebot_real.urdf
+      # restocking's own turns in place never go faster than this on the real robot
+      # (the sim's 1.2 rad/s spun it twice and lost the localization).
+      turn_min_max: 0.8
       # Forklift (René's control_forklift): the Tang Nano 9K lift on USB serial, its lift
       # calibration (forklift_calibrate wrote it on this robot) and the controller's
       # local socket (forklift_controller owns the port, forklift_operate talks to it).
@@ -533,7 +536,7 @@ steps:
     modes: [real]
     when: {forklift: real}
     stage: restocking
-    cmd: "ros2 run main_ros forklift_support_case --image-topic /camera/image_rect --rate-hz 5"
+    cmd: "ros2 run main_ros forklift_support_case --image-topic /camera/image_rect --rate-hz 2"   # 2 Hz: less CPU on the 2 GB Jetson; the bridge waits up to 10 s for a stable case
     ready:
       - message: /forklift/support_case
     timeout_s: 30

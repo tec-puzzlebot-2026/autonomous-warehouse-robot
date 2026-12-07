@@ -28,10 +28,15 @@ class BreakAway:
     def command(self, v, w, heading, now):
         """Angular speed to send for (v, w); only turns in place are touched."""
         w = float(w)
-        if abs(w) < 1e-6 or abs(v) > 0.01 or heading is None:
+        if abs(w) < 1e-6 or abs(v) > 0.01:
             self._stall = None
             return w
         w = math.copysign(max(abs(w), self.floor), w)
+        if heading is None:
+            # no fresh heading (odometry late: a busy computer): never call that a
+            # stall, or the floor climbs and the robot spins fast once it catches up
+            self._stall = None
+            return w
         if self._stall is None:
             self._stall = (now, heading)
         elif abs(_wrap(heading - self._stall[1])) > math.radians(1.0):

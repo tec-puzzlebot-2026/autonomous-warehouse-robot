@@ -465,8 +465,10 @@ class RestockPorts:
 
     def _turn_cmd(self, v, w):
         """Angular speed actually sent (a turn in place gets the break-away speed)."""
-        return self.break_away.command(v, w, None if self.odom is None else self.odom[2],
-                                       self.clock())
+        now = self.clock()
+        fresh = (self.odom is not None and getattr(self, 'odom_t', None) is not None
+                 and now - self.odom_t <= 0.3)
+        return self.break_away.command(v, w, self.odom[2] if fresh else None, now)
 
     def drive_straight(self, distance, centered=False, line=None):
         """Drive `distance` m by odometry. centered: steer to the middle between the side
