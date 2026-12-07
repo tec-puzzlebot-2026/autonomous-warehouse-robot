@@ -223,6 +223,7 @@ setup(
             'forklift_pick_back = main_ros.manipulation.control_forklift.pick_back:main',
             'forklift_support_case = main_ros.manipulation.camera_case_node:main',
             'forklift_diag = main_ros.manipulation.forklift_diag:main',
+            'forklift_home = main_ros.manipulation.forklift_home:main',
             'real_pick_trial = main_ros.manipulation.real_pick_trial:main',
             'forklift_trial_dashboard = main_ros.manipulation.trial_dashboard:main',
             # lift calibration from an SSH terminal (keys; the teammate's `calibrar`)

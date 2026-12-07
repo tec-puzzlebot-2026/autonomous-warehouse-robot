@@ -231,7 +231,7 @@ stale_process_patterns:
   - 'lib/main_ros/differential_drive( |$)'
   - 'lib/robot_state_publisher/robot_state_publisher( |$)'
   - 'lib/rf2o_laser_odometry/rf2o_laser_odometry_node( |$)'
-  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_operate_when_ready|forklift_controller|forklift_support_case|forklift_diag)( |$)'
+  - 'lib/main_ros/(sim_forklift|forklift_bridge|forklift_pick_back|forklift_operate|forklift_operate_when_ready|forklift_controller|forklift_support_case|forklift_diag|forklift_home)( |$)'
 
 # =============================================================================
 # Steps, started in this order. Each waits for its readiness checks before
@@ -508,12 +508,24 @@ steps:
     when: {forklift: real}        # not with forklift: nofork
     stage: restocking
     cmd: "ros2 run main_ros forklift_operate_when_ready --port {forklift_port} --calibration {forklift_calibration} --socket {forklift_socket} --timeout 60"
+    # ready when it reports its state (READY_STOPPED: configured, zero not yet searched)
+    ready:
+      - message: /forklift/state
+    timeout_s: 75                 # up to 60 s waiting for the FPGA's telemetry
+    hint: "forklift_controller must have FPGA telemetry (forklift_diag.txt: controller ... telemetry=True); see forklift_operate.txt (estado: ...)."
+
+  # forklift_operate never searches its zero by itself: it waits for a 0 mm goal (the
+  # trial dashboard's 'Cero'). This sends it, the forks go down to the bottom switch
+  # (D3/D5), and the lift height starts on /forklift/current_height_mm.
+  - name: forklift_home
+    modes: [real]
+    when: {forklift: real}
+    stage: restocking
+    cmd: "ros2 run main_ros forklift_home --attempts 3"
     ready:
       - message: /forklift/current_height_mm
-    # up to 60 s for the FPGA, then the lift drives down to its bottom switch (D3/D5)
-    # before the first height is published
-    timeout_s: 150
-    hint: "The height comes only after the physical zero: the lift must reach its bottom switch D3/D5. See forklift_diag.txt (state, switches, controller, USB) and forklift_operate.txt (estado: ...)."
+    timeout_s: 120
+    hint: "The forks must reach the bottom switch D3/D5 (forklift_home.txt says what the lift answered; forklift_diag.txt shows both switches)."
 
   # The camera's support case in front of the forks (PISO, RACK, PLATAFORMA) on
   # /forklift/support_case: the bridge picks the fork height from it.
