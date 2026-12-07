@@ -276,6 +276,17 @@ class RestockSettings:
     dock_slot_gap: float = 0.03
     dock_min_inside_m: float = 0.02
     dock_entrance_standoff_m: float = 0.35
+    # The first box goes this much deeper than the dock's inside point (the map's
+    # inside point stops short of the trailer's back wall).
+    dock_extra_in_m: float = 0.0
+    # A trailer that looks full still takes the box (the boxes are taken out by hand):
+    # it goes in until its near face is dock_overflow_in_m past the mouth. False: a
+    # full trailer's box goes to the drop zone.
+    dock_overflow: bool = False
+    dock_overflow_in_m: float = 0.10
+    # No dock for the box (no dock known, none shows its logo, its QR not read): carry
+    # it to this company's dock instead of the drop zone ('' = the drop zone).
+    fallback_dock: str = ''
     # Debug (launch deliver_only:=<company>): the run starts as if a box of that company
     # were on the forks. No real box: the lift goes up to debug_carry_height_mm, the robot
     # goes straight to delivery and the run ends after the set-down.
@@ -453,6 +464,7 @@ class RestockCore:
     """Phase-2 state machine. Call start(), then tick() at ~10 Hz."""
 
     def __init__(self, ports, settings=None, mission='restocking', folder=None, zone_cfg=None):
+        self._fallback_for = None      # box id being carried to the fallback_dock
         self.p = ports
         self._gate_misses = []                      # boxes outside the spot band (log)
         self.zone_cfg = zone_cfg or ZoneConfig()      # older mission folders without zones.yaml
@@ -2769,13 +2781,13 @@ class RestockCore:
         if self.s.deliver_to == 'drop_zone' and self.world.drop_zone is not None:
             self._goto('FLOOR_GO', why='to the drop zone')
             return
-        if box.company is not None and box.company not in self.world.docks \
+        if dock is None and box.company is not None and box.company not in self.world.docks \
                 and self.world.openings:
             self._goto('OPENING_GO', tried=list(tried))
             return
-        if box.company is None or box.company not in self.world.docks:
+        if dock is None and (box.company is None or box.company not in self.world.docks):
             why = 'data missing' if box.company is None else f'no dock known for {box.company}'
-            self._goto('FLOOR_GO', why=why)
+            self._no_dock(why)
             return
         d = self.world.docks[dock or box.company]
         tried = list(tried)
@@ -2803,7 +2815,7 @@ class RestockCore:
         left = [o for o in self.world.openings if tuple(o.entrance) not in
                 [tuple(t) for t in tried]]
         if not left:
-            self._goto('FLOOR_GO', why=f'no opening shows the {box.company} logo')
+            self._no_dock(f'no opening shows the {box.company} logo')
             return
         o = min(left, key=lambda q: math.hypot(q.entrance[0] - here[0], q.entrance[1] - here[1]))
         goal = self._opening_look_pose(o)
@@ -2941,7 +2953,8 @@ class RestockCore:
         box, ph = self.box, self.ph
         d = self.world.docks.get(ph['dock'])
         own, right, placed = self._logo_reads(d) if d is not None else ({}, {}, False)
-        expected = box.company
+        expected = (self.s.fallback_dock if self._fallback_for == box.id
+                    else box.company)
         if expected in own or (not own and not right and not self.s.require_logo) or \
                 (placed and not own and right and expected not in right
                  and not self.s.require_logo):
@@ -2967,14 +2980,14 @@ class RestockCore:
             return
         left = left or [q for c, q in self.world.docks.items() if c not in tried]
         if not left:
-            self._goto('FLOOR_GO', why=f'no dock shows the {expected} logo')
+            self._no_dock(f'no dock shows the {expected} logo')
             return
         nxt = min(left, key=lambda q: math.hypot(q.entrance[0] - here[0],
                                                  q.entrance[1] - here[1]))
         dock = nxt
         self._nav(dock.entrance, self.s.profile_carrying,
                   lambda: self._at_dock(dock.company, tried),
-                  lambda r: self._goto('FLOOR_GO', why=f'other dock unreachable ({r})'),
+                  lambda r: self._no_dock(f'other dock unreachable ({r})'),
                   'to the next dock')
 
     def _logo_reads(self, dock):
@@ -3043,11 +3056,15 @@ class RestockCore:
         self.ph['dock'] = dock
         if tries == 0:
             _, k, fits = self._dock_slot(dock)
-            if not fits:
+            if not fits and self.s.dock_overflow:
+                self._event(f'{self.box.id}: the {dock} trailer looks full ({k} boxes in it): '
+                            f'taking it in anyway, {100 * self.s.dock_overflow_in_m:.0f} cm '
+                            'past the mouth')
+            elif not fits:
                 self._event(f'{self.box.id}: the {dock} trailer is full ({k} boxes in it)')
                 self._goto('FLOOR_GO', why=f'the {dock} trailer is full')
                 return
-            if k:
+            elif k:
                 short = 100 * k * (self.spec.depth + self.s.dock_slot_gap)
                 self._event(f'{self.box.id}: {k} box(es) already in the {dock} trailer: '
                             f'this one goes {short:.0f} cm short of the first')
@@ -3104,17 +3121,25 @@ class RestockCore:
         k = self._dock_count(dock)
         th = d.entrance[2]
         step = self.spec.depth + self.s.dock_slot_gap
-        x = d.inside[0] - k * step * math.cos(th)
-        y = d.inside[1] - k * step * math.sin(th)
+        back = k * step - self.s.dock_extra_in_m        # >0: toward the mouth
+        x = d.inside[0] - back * math.cos(th)
+        y = d.inside[1] - back * math.sin(th)
         along = (x - d.entrance[0]) * math.cos(th) + (y - d.entrance[1]) * math.sin(th)
         past_mouth = along - self.spec.depth / 2 - self.s.dock_entrance_standoff_m
-        return (x, y), k, past_mouth >= self.s.dock_min_inside_m
+        fits = past_mouth >= self.s.dock_min_inside_m
+        if not fits and self.s.dock_overflow:
+            # looks full: just past the mouth (dock_overflow_in_m), in front of the rest
+            along = (self.s.dock_entrance_standoff_m + self.spec.depth / 2
+                     + self.s.dock_overflow_in_m)
+            x = d.entrance[0] + along * math.cos(th)
+            y = d.entrance[1] + along * math.sin(th)
+        return (x, y), k, fits
 
     def _dock_capacity(self, d):
         """How many boxes fit one behind the other in trailer d (Dock)."""
         th = d.entrance[2]
         along0 = (d.inside[0] - d.entrance[0]) * math.cos(th) + \
-            (d.inside[1] - d.entrance[1]) * math.sin(th)
+            (d.inside[1] - d.entrance[1]) * math.sin(th) + self.s.dock_extra_in_m
         room = along0 - self.spec.depth / 2 - self.s.dock_entrance_standoff_m \
             - self.s.dock_min_inside_m
         return max(0, int(room // (self.spec.depth + self.s.dock_slot_gap)) + 1) \
@@ -3186,6 +3211,17 @@ class RestockCore:
         else:
             self._goto('SET_DOWN', where=where, dock=dock, dist=dist, tries=tries, spot=spot)
 
+    def _no_dock(self, why):
+        """No dock for this box: the fallback company's dock (fallback_dock), once;
+        else (or when that fails too) the drop zone / free area."""
+        box, fb = self.box, self.s.fallback_dock
+        if fb and fb in self.world.docks and self._fallback_for != box.id:
+            self._fallback_for = box.id
+            self._event(f'{box.id}: {why}: taking it to the {fb} dock instead')
+            self._goto('DELIVER_GO', dock=fb)
+            return
+        self._goto('FLOOR_GO', why=why)
+
     # ── the free area by the docks (QR fallback, or no dock) ─────────────
     def _enter_FLOOR_GO(self, why=''):
         box = self.box
@@ -3195,6 +3231,7 @@ class RestockCore:
                              'FLOOR_GO', why=why)
             return
         self.ph['why'] = why
+        self._floor_why = why
         centroid = [d.entrance[:2] for d in self.world.docks.values()]
         z = self.world.drop_zone
         if z is not None and z.contains(*spot):
@@ -3226,7 +3263,8 @@ class RestockCore:
             return
         if box.company is not None:                       # no dock for it: leave it here
             where = 'drop zone' if self.world.drop_zone is not None else 'free area'
-            self._box_end('no_dock', f'left in the {where} (no dock for {box.company})')
+            why = getattr(self, '_floor_why', '') or f'no dock for {box.company}'
+            self._box_end('no_dock', f'left in the {where} ({why})')
             return
         pose = self.p.slam_pose()
         box.yaw = math.atan2(pose[1] - box.y, pose[0] - box.x)

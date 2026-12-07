@@ -80,6 +80,14 @@ modes:
       # them decimetres off and Sendero stops in the wrong spot (or the box is "not
       # where ours is" when it gets there). They are seen again from a nearer viewpoint.
       max_far_range: 2.0
+      # Delivery on the real arena: the first box goes 20 cm deeper than the map's
+      # inside point (it stopped ~30 cm short of the back wall); a trailer that looks
+      # full still takes the box, 10 cm past its mouth (the boxes are emptied by hand);
+      # a box with no dock (none known, no logo matches, QR not read) goes to walnut.
+      dock_extra_in_m: 0.20
+      dock_overflow: true
+      dock_overflow_in_m: 0.10
+      fallback_dock: walnut
     perf_capture:
       - name: perf_tegrastats   # RAM, swap, CPU per core, GPU (GR3D), temperatures, 1 s
         cmd: "tegrastats --interval 1000 | while IFS= read -r l; do printf '%(%T)T %s\\n' -1 \"$l\"; done"

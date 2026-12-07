@@ -168,7 +168,10 @@ def test_real_vision_thresholds_and_closest_box_only_on_the_real_robot():
     assert float(real['placeholders']['vision_conf']) == 0.80
     assert real['placeholders']['box_target_select'] == 'closest'
     assert real['restock_overrides'] == {'logo_min_conf': 0.80, 'min_far_conf': 0.80,
-                                         'fixed_logos': {}, 'max_far_range': 2.0}
+                                         'fixed_logos': {}, 'max_far_range': 2.0,
+                                         'dock_extra_in_m': 0.20, 'dock_overflow': True,
+                                         'dock_overflow_in_m': 0.10,
+                                         'fallback_dock': 'walnut'}
     assert 'restock_overrides' not in cfg['modes']['sim']
     step = next(s for s in cfg['steps'] if s['name'] == 'vision_gpu')
     for key in ('logo_detector.conf={vision_conf}', 'box_far.min_conf={vision_conf}',
