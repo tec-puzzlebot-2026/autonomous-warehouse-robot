@@ -1796,7 +1796,8 @@ class RestockCore:
                 miss = (f'; the boxes seen are {100 * al:+.0f} cm along / {100 * ac:+.0f} cm '
                         f'across the line ours was spotted on (band: '
                         f'{100 * st.dock_spot_across_m:.0f} cm across)')
-            return {'why': seen + (f' (else: {common})' if common else '') + qr_why + miss,
+            return {'why': seen + (f' (else: {common})' if common else '') + qr_why + miss +
+                           self._match_diag_text(radius),
                     'turn': self._turn_hint(cam, msgs, expect),
                     'others': common == 'none of the boxes is where ours is'}
         mask_n, qr_n, qr_text, located = [], [], [], 0
@@ -2079,6 +2080,22 @@ class RestockCore:
                 + qr_note)
         return {'line': line, 'line_map': line_map, 'text': text, 'spread': spread}
 
+    def _match_diag_text(self, radius):
+        """For the log, why the boxes in view were not ours: how many outlines gave no
+        plausible box face, were outside the spotted band, or how far the nearest was."""
+        d = getattr(self, '_match_diag', None)
+        if not d or not d['cands']:
+            return ''
+        parts = [f"{d['cands']} box outlines"]
+        if d['unfit']:
+            parts.append(f"{d['unfit']} with no plausible face")
+        if d['gated']:
+            parts.append(f"{d['gated']} outside the spotted band")
+        if d['errs']:
+            parts.append(f"nearest {100 * min(d['errs']):.0f} cm from where ours is tracked "
+                         f"(accepted: {100 * radius:.0f} cm)")
+        return '; ' + ', '.join(parts)
+
     def _match_frames(self, cam, msgs, expect, z, n0, radius, unique, normals=(),
                       gate=None):
         """([(t, candidate, frame)], [why]) of the frames in which our box is found: the
@@ -2087,10 +2104,12 @@ class RestockCore:
         with the face direction n0, else the first of `normals` that gives a plausible
         fit (the prior direction can be off)."""
         matched, why = [], []
+        diag = self._match_diag = {'cands': 0, 'unfit': 0, 'gated': 0, 'errs': []}
         for t, d in msgs:
             frame = d.get('frame') or [2 * cam.cx, 2 * cam.cy]
             errs = []
             for c in self._candidates(d, frame):
+                diag['cands'] += 1
                 f = None
                 for n in (n0,) + tuple(normals):
                     f = BD.fit_face(cam, c['box'], frame, self.spec, z, n)
@@ -2098,13 +2117,17 @@ class RestockCore:
                         break
                     f = None
                 if f is None:
+                    diag['unfit'] += 1        # no plausible box face for this outline
                     continue
                 ctr = BD.box_center(f, self.spec.depth)
                 if gate is not None and not gate(ctr):
+                    diag['gated'] += 1
                     continue                  # not where ours was spotted: a neighbour
                 err = self._match_error(ctr, expect)
                 errs.append((err + (0.03 if c['weak'] else 0.0), c, f))
             errs.sort(key=lambda ec: ec[0])
+            if errs:
+                diag['errs'].append(errs[0][0])
             ok = errs and errs[0][0] <= radius and (
                 not unique or len(errs) == 1 or errs[1][0] > 1.5 * errs[0][0] + 0.05)
             if ok:
