@@ -399,8 +399,8 @@ class ForkliftBridge(Node):
             if pub.get_subscription_count() == 0:
                 return False, 'no lift node (forklift_operate / sim_forklift)', False
             approach = float(getattr(self, 'set_down_approach_mm', 0.0) or 0.0)
-            goals = [approach, self.set_down_mm] if approach > self.set_down_mm \
-                else [self.set_down_mm]
+            goals = [approach, self.set_down_mm] \
+                if self.set_down_mm <= 0.0 < approach else [self.set_down_mm]
             deadline = time.monotonic() + self.set_down_timeout
             for i, goal in enumerate(goals):
                 ok, reason, canceled = self.lower_to(goal_handle, pub, goal,

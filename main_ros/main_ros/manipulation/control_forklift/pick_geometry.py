@@ -61,6 +61,10 @@ class PickConfig:
     # "Encoder sin avance": GOAL_NOT_REACHED, e.g. 45-48 of 50 mm) counts as lifted when
     # it is at most this far short [mm]; 0 = every stall aborts the pick (as before).
     lift_stall_accept_mm: float = 0.0
+    # ... or when it lifted the box at least this far above the insertion height [mm]
+    # (from a rack the lift stalls ~15 mm up under a box; enough to back out with it);
+    # 0 = off
+    lift_stall_min_rise_mm: float = 0.0
     check_ir_during_insertion: bool = True
     min_reverse_speed_mps: float = .020
     # slowest forward command while inserting: the simulated base does not move below

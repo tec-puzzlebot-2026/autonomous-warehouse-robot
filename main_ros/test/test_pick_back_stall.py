@@ -57,3 +57,37 @@ def test_the_real_config_accepts_8_mm():
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'forklift')
     cfg = PickConfig.load(os.path.join(here, 'pick_real_10cm_classical_trial.json'))
     assert cfg.lift_stall_accept_mm == 8.0
+
+
+RACK = ('GOAL_NOT_REACHED: Encoder sin avance durante 0.5 s: meta=86.5 mm, objetivo=919, '
+        'encoder=492, error=427 cuentas; admite una nueva meta')
+
+
+def test_from_a_rack_a_stall_that_lifted_the_box_12_mm_or_more_counts():
+    """Run of 2026-12-07 16:20: inserted at 28.5 mm, the lift stalled at ~46 mm under the
+    box (17.8 mm up): the box is off the rack, the pick goes on."""
+    o, clock = lifting()
+    o.cfg.lift_stall_min_rise_mm = 12.0
+    o.insert_height_mm, o.lift_goal = 28.5, 86.5
+    o.receive('lift_state', Msg(RACK))
+    assert o.aborted is None and o.lift_stall_ok and abs(o.lift_stall_mm - 46.3) < 0.2
+    clock['t'] += 0.1
+    o.receive('lift_state', Msg('READY_STOPPED'))
+    o.receive('height', Msg(46.0))
+    assert o.lift_arrived()
+
+
+def test_a_stall_barely_above_the_insertion_still_aborts():
+    o, _ = lifting()
+    o.cfg.lift_stall_min_rise_mm = 12.0
+    o.insert_height_mm, o.lift_goal = 45.0, 98.0       # ~7.5 mm up only
+    o.receive('lift_state', Msg(RACK.replace('meta=86.5', 'meta=98.0')))
+    assert o.aborted and 'GOAL_NOT_REACHED' in o.aborted
+
+
+def test_the_real_config_never_uses_the_0_mm_goal_in_a_pick():
+    import os
+    from main_ros.manipulation.control_forklift.pick_geometry import PickConfig
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config', 'forklift')
+    cfg = PickConfig.load(os.path.join(here, 'pick_real_10cm_classical_trial.json'))
+    assert min(cfg.camera_case_heights_mm.values()) > 0 and cfg.lift_stall_min_rise_mm == 12.0

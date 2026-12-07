@@ -153,7 +153,11 @@ modes:
       # pick waits for a stable /forklift/support_case and lifts to that case's height.
       # pick_back drives on /forklift/pick_cmd_vel and the bridge copies it to the relay
       # (/cmd_vel_in). Used with forklift: real.
-      forklift_cmd: "ros2 run main_ros forklift_bridge --ros-args -p use_sim_time:=false -p pick_config:=pick_real_10cm_classical_trial.json -p base_cmd_topic:=/cmd_vel_in -p case_wait_s:=10.0"
+      # set_down_height_mm 2: the forks go down to a height goal, never to the 0 mm
+      # "find the bottom switch" goal during the mission: the D3/D5 telemetry is not
+      # reliable (WAIT_SWITCH_DATA; or the motor drove past the bottom and the encoder
+      # lost count: FAULT encoder -1880, run of 2026-12-07). Only forklift_home uses 0.
+      forklift_cmd: "ros2 run main_ros forklift_bridge --ros-args -p use_sim_time:=false -p pick_config:=pick_real_10cm_classical_trial.json -p base_cmd_topic:=/cmd_vel_in -p case_wait_s:=10.0 -p set_down_height_mm:=2.0"
       # Odometry: wheels = the Hackerboard encoders (rad/s) with Chris's calibration
       # (navigation/calibration/motion/motion_model.yaml: a radius per wheel, the
       # wheelbase, the noise); laser = rf2o LiDAR scan matching, the backup. Also at

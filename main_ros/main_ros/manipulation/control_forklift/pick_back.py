@@ -304,7 +304,8 @@ class PhysicalPickBack(Node):
         accept = float(getattr(self.cfg, "lift_stall_accept_mm", 0.0) or 0.0)
         if getattr(self, "lift_stall_ok", False):
             return True
-        if accept <= 0 or self.phase != "levantando" or \
+        if (accept <= 0 and not getattr(self.cfg, "lift_stall_min_rise_mm", 0.0)) or \
+                self.phase != "levantando" or \
                 not text.startswith("GOAL_NOT_REACHED"):
             return False
         m = self.STALL_RE.search(text)
@@ -314,12 +315,23 @@ class PhysicalPickBack(Node):
         if target <= 0 or meta <= 0:
             return False
         short_mm = abs(err) * meta / target
-        if short_mm > accept:
+        reached_mm = meta - short_mm
+        rise_mm = reached_mm - float(getattr(self, "insert_height_mm", 0.0) or 0.0)
+        min_rise = float(getattr(self.cfg, "lift_stall_min_rise_mm", 0.0) or 0.0)
+        if short_mm <= accept:
+            why = f"lift_stall_accept_mm {accept:g}"
+        elif min_rise > 0 and rise_mm >= min_rise:
+            # the lift stalls under a box near the same height every time (~45 mm on
+            # the real lift): from a rack it lifted the box this far off its support,
+            # enough to back out with it
+            why = f"subió {rise_mm:.1f} mm sobre la inserción >= lift_stall_min_rise_mm {min_rise:g}"
+        else:
             return False
         self.lift_stall_ok = True
+        self.lift_stall_mm = reached_mm
         self.get_logger().warn(f"elevador detenido {short_mm:.1f} mm bajo la meta "
-                               f"({meta:.1f} mm): se acepta como levantado "
-                               f"(lift_stall_accept_mm {accept:g})")
+                               f"({meta:.1f} mm, en {reached_mm:.1f} mm): se acepta como "
+                               f"levantado ({why})")
         return True
 
     def lift_command(self, height_mm):
@@ -335,11 +347,11 @@ class PhysicalPickBack(Node):
         state, height = self.fresh("lift_state", .8), self.fresh("height", .8)
         if getattr(self, "lift_stall_ok", False):
             # stalled close below the goal (stall_close_enough): stopped is arrived
-            accept = float(self.cfg.lift_stall_accept_mm)
+            reached = getattr(self, "lift_stall_mm", self.lift_goal)
             return (state is not None and
                     state.data.startswith(("GOAL_NOT_REACHED", "STOPPED", "READY_STOPPED")) and
                     height is not None and math.isfinite(height.data) and
-                    self.lift_goal - accept - self.cfg.lift_tolerance_mm <= height.data)
+                    reached - 2.0 * self.cfg.lift_tolerance_mm <= height.data)
         return (self.lift_ack and state is not None and state.data == "ARRIVED" and
                 self.arrival_seq.get("lift_state", 0) > self.lift_sent_seq and
                 height is not None and self.arrival_seq.get("height", 0) > self.lift_sent_seq and

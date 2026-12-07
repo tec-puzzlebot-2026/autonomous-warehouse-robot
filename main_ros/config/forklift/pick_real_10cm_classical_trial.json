@@ -15,6 +15,7 @@
   "insertion_depth_m": 0.075,
   "fixed_pallet_gap_m": 0.10,
   "lift_stall_accept_mm": 8.0,
+  "lift_stall_min_rise_mm": 12.0,
   "lift_travel_mm": 58,
   "min_pick_distance_m": 0.225,
   "max_pick_distance_m": 0.368,
@@ -70,7 +71,7 @@
   "box_height_m": 0.12,
   "floor_insert_height_mm": 0.0,
   "camera_case_heights_mm": {
-    "PISO": 0.0,
+    "PISO": 2.0,
     "RACK": 28.5,
     "PLATAFORMA": 60.0
   },
