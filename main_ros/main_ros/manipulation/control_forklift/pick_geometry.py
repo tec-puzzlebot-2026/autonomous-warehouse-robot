@@ -77,6 +77,9 @@ class PickConfig:
     pallet_support_zero_offset_mm: float = 0.0
     camera_case_heights_mm: dict | None = None
     camera_case_lift_travel_mm: dict | None = None
+    # Fixed initial gap from fork tips to the pallet's front face.  The
+    # classifier is the only required visual measurement in this mode.
+    fixed_pallet_gap_m: float | None = None
 
     @classmethod
     def load(cls, path):
@@ -187,6 +190,17 @@ class PickConfig:
                 raise ValueError("El modo de tres casos requiere cámara clásica, sin IR de carga ni LiDAR")
         elif self.camera_case_lift_travel_mm is not None:
             raise ValueError("camera_case_lift_travel_mm requiere camera_case_heights_mm")
+        if self.fixed_pallet_gap_m is not None:
+            if (self.camera_case_heights_mm is None or
+                    not isinstance(self.fixed_pallet_gap_m, (int, float)) or
+                    not math.isfinite(self.fixed_pallet_gap_m) or
+                    self.fixed_pallet_gap_m <= 0):
+                raise ValueError("fixed_pallet_gap_m requiere tres casos y una distancia positiva")
+            forward = self.fixed_pick_forward_m()
+            travel = self.fixed_pallet_gap_m + self.insertion_depth_m
+            if (not self.min_pick_distance_m <= forward <= self.max_pick_distance_m or
+                    not .12 <= travel <= .30):
+                raise ValueError("La separación fija deja la toma fuera del recorrido permitido")
         if self.vision_mode not in ("bands", "solid"):
             raise ValueError("vision_mode debe ser bands o solid")
         if self.static_transforms is not None:
@@ -218,6 +232,12 @@ class PickConfig:
         if case is not None and self.camera_case_lift_travel_mm is not None:
             return self.camera_case_lift_travel_mm[case]
         return self.lift_travel_mm
+
+    def fixed_pick_forward_m(self):
+        """Front-face position in base_link from the known fork-tip gap."""
+        if self.fixed_pallet_gap_m is None:
+            return None
+        return self.fork_reach_m + self.fixed_pallet_gap_m
 
     def case_height_mm(self, label):
         return None if self.camera_case_heights_mm is None else self.camera_case_heights_mm.get(label)

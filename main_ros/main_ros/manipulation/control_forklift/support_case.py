@@ -31,6 +31,26 @@ def _largest_central_blue_support(hsv):
     return max(candidates)[1] if candidates else None
 
 
+def _split_floor_pallet(hsv):
+    """Join separated blue pallet feet below the box when no solid support exists."""
+    height, width = hsv.shape[:2]
+    mask = cv2.inRange(hsv, (95, 60, 35), (135, 255, 255))
+    mask[:int(0.70 * height)] = 0
+    mask[:, :int(0.28 * width)] = 0
+    mask[:, int(0.72 * width):] = 0
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT,
+                                       (max(3, round(width * 0.07)), 3))
+    joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    count, _, stats, _ = cv2.connectedComponentsWithStats(joined, 8)
+    candidates = []
+    for index in range(1, count):
+        x, y, w, h, area = [int(value) for value in stats[index]]
+        if (area >= 0.0015 * width * height and w >= 0.12 * width and
+                h / w <= 0.29 and x <= width / 2 <= x + w):
+            candidates.append((area, (x, y, w, h)))
+    return max(candidates)[1] if candidates else None
+
+
 def _red_rack_rail(hsv):
     height, width = hsv.shape[:2]
     hue, saturation, value = cv2.split(hsv)
@@ -80,7 +100,9 @@ def classify_image(image):
         return RACK
     support = _largest_central_blue_support(hsv)
     if support is None:
-        return SIN_CLASIFICAR
+        support = _split_floor_pallet(hsv)
+        if support is None:
+            return SIN_CLASIFICAR
     _, _, width, height = support
     if height / width >= 0.32:
         return PLATAFORMA

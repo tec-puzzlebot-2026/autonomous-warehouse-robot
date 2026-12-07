@@ -16,7 +16,7 @@ back out to the start pose), on top of `forklift_operate` (the real Tang board) 
   PickBox     starts `forklift_pick_back --level floor|first|measured --execute` for the goal,
               relays its drive commands to the base, reports its phases as feedback,
               and answers success on "Done", failure on "Error: <reason>".
-              The camera-case trial sends direct fork goals of 0, 21 or 60 mm.
+              The camera-case trial sends the configured direct fork goals.
               With a three-case pick config (camera_case_heights_mm, e.g.
               pick_real_10cm_classical_trial.json) a mission goal (floor / first) is
               turned into the teammate's tested camera-case pick: the bridge waits for
@@ -225,7 +225,9 @@ class ForkliftBridge(Node):
             if g.box_id == 'real_pick_trial' and not valid_goal:
                 goal_handle.succeed()
                 result.success = False
-                result.reason = ('la prueba sólo admite horquillas a 0, 21 o 60 mm'
+                result.reason = (('la prueba sólo admite metas de horquillas: ' +
+                                  ', '.join(f'{case}={height:g}' for case, height in
+                                            case_heights.items()) + ' mm')
                                  if case_heights is not None else
                                  'la prueba sólo admite apoyos fijos de 0, 20 o 50 mm')
                 return result

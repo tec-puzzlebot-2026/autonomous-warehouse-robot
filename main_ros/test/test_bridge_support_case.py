@@ -124,3 +124,15 @@ def test_the_trial_keeps_its_own_path():
     g.request.distance = 0.30
     assert b.execute_pick(g).success
     assert b.calls == [('floor', 0.30, None)]
+
+
+def test_phase4_stops_where_the_fixed_gap_pick_expects_the_face():
+    """pick_back no longer measures the face (fixed_pallet_gap_m): Phase 4's hand-off
+    must leave the fork tips exactly that far from it."""
+    import yaml
+    from main_ros.manipulation.control_forklift.pick_geometry import PickConfig
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config')
+    cfg = PickConfig.load(os.path.join(here, 'forklift', 'pick_real_10cm_classical_trial.json'))
+    restock = yaml.safe_load(open(os.path.join(here, 'restock.yaml')))['restock']
+    assert abs(restock['dock_handoff_gap'] - cfg.fixed_pallet_gap_m) < 1e-6
+    assert abs(restock['robot_front_x'] - cfg.fork_reach_m) < 0.005

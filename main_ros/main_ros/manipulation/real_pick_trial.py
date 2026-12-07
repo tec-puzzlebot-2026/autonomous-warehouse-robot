@@ -38,7 +38,7 @@ from warehouse_msgs.action import PickBox, SetDownBox
 from .control_forklift.classical_face import measure_classical_distance, measure_classical_face
 from .control_forklift.pick_geometry import (PickConfig, image_to_bgr, pose_matrix,
                                              rear_clearance, stamp_seconds, yaw)
-from .real_pick_trial_core import (StableBox, StableClassicalFace, StableFloorFace, StableVisionFace, camera_intrinsics,
+from .real_pick_trial_core import (BoxMeasure, StableBox, StableClassicalFace, StableFloorFace, StableVisionFace, camera_intrinsics,
                                    choose_level, classify_trial_support,
                                    detector_frame_is_fresh, floor_face_plausible,
                                    measure_box, return_error,
@@ -233,21 +233,30 @@ class RealPickTrial(Node):
             if stamp <= self.last_detector_stamp or not detector_frame_is_fresh(now_ros, stamp, 0):
                 raise ValueError('sin imagen nueva de cámara')
             self.last_detector_stamp = stamp
-            camera = self.fresh('camera', 10.0)
-            if camera is None:
-                raise ValueError('esperando camera_info reciente')
-            if (camera.header.frame_id != image.header.frame_id or
-                    (camera.width, camera.height) != (image.width, image.height)):
-                raise ValueError('camera_info no corresponde a la imagen')
             frame = image_to_bgr(image)
-            rectified = self.detector_image_topic.endswith('/image_rect')
-            if not rectified and any(camera.d):
-                frame = cv2.undistort(frame, np.asarray(camera.k, float).reshape(3, 3),
-                                      np.asarray(camera.d, float))
-            intrinsic = camera_intrinsics(camera, rectified)
-            camera_pose = self.camera_pose(camera.header.frame_id)
             assumed_floor = False
-            if self.cfg.camera_case_heights_mm is not None:
+            if self.cfg.fixed_pallet_gap_m is not None:
+                case = self.fresh('support_case', 2.5)
+                if case is None or self.cfg.case_height_mm(case.data.strip()) is None:
+                    raise ValueError('esperando caso visual PISO/RACK/PLATAFORMA')
+                value = BoxMeasure(0.0, 0.0, self.cfg.fixed_pick_forward_m(),
+                                   0.0, self.cfg.box_width_m)
+                self.backup_support_mm = None
+            else:
+                camera = self.fresh('camera', 10.0)
+                if camera is None:
+                    raise ValueError('esperando camera_info reciente')
+                if (camera.header.frame_id != image.header.frame_id or
+                        (camera.width, camera.height) != (image.width, image.height)):
+                    raise ValueError('camera_info no corresponde a la imagen')
+                rectified = self.detector_image_topic.endswith('/image_rect')
+                if not rectified and any(camera.d):
+                    frame = cv2.undistort(frame, np.asarray(camera.k, float).reshape(3, 3),
+                                          np.asarray(camera.d, float))
+                intrinsic = camera_intrinsics(camera, rectified)
+                camera_pose = self.camera_pose(camera.header.frame_id)
+            if (self.cfg.fixed_pallet_gap_m is None and
+                    self.cfg.camera_case_heights_mm is not None):
                 value, _ = measure_classical_distance(frame, intrinsic, camera_pose, self.cfg)
                 if now - self.last_backup_at >= 1.0:
                     self.last_backup_at = now
@@ -258,7 +267,7 @@ class RealPickTrial(Node):
                     except (ValueError, cv2.error):
                         self.backup_support_mm = None
                 value = replace(value, support_z_mm=self.backup_support_mm)
-            else:
+            elif self.cfg.fixed_pallet_gap_m is None:
                 try:
                     value, _ = measure_classical_face(frame, intrinsic, camera_pose, self.cfg)
                 except ValueError as exc:
@@ -296,11 +305,13 @@ class RealPickTrial(Node):
                 raise ValueError(f'elevador={lift.data}; visión disponible, R bloqueada')
             if abs(odom.twist.twist.linear.x) > .005 or abs(odom.twist.twist.angular.z) > .03:
                 raise ValueError('esperando robot detenido para habilitar R')
-            if not self.cfg.min_pick_distance_m <= value.forward_m <= self.cfg.max_pick_distance_m:
+            if (self.cfg.fixed_pallet_gap_m is None and
+                    not self.cfg.min_pick_distance_m <= value.forward_m <= self.cfg.max_pick_distance_m):
                 raise ValueError(f'distancia {value.forward_m:.3f} m fuera de ventana de toma')
             if self.cfg.camera_case_heights_mm is None and not assumed_floor and value.support_z_mm is None:
                 raise ValueError('sin altura de apoyo del pallet')
-            if abs(value.lateral_m) > self.cfg.max_lateral_error_m:
+            if (self.cfg.fixed_pallet_gap_m is None and
+                    abs(value.lateral_m) > self.cfg.max_lateral_error_m):
                 raise ValueError(f'caja desalineada {value.lateral_m*1000:+.0f} mm')
             now = time.monotonic()
             pose = self.pose(odom)
@@ -310,7 +321,9 @@ class RealPickTrial(Node):
                 value = self.vision_faces.add(now, pose, value,
                                               self.cfg.observation_spread_m)
                 if value is None:
-                    self.last_detail = (f'confirmando distancia con '
+                    what = ('caso visual' if self.cfg.fixed_pallet_gap_m is not None
+                            else 'distancia')
+                    self.last_detail = (f'confirmando {what} con '
                                         f'{len(self.vision_faces.samples)}/{self.vision_faces.count} imágenes')
                     return False
             elif assumed_floor:
@@ -509,12 +522,24 @@ class RealPickTrial(Node):
             goal_text = f'{target_height:.1f} mm' if target_height is not None else '--'
             lift_text = (f'+{self.cfg.lift_travel_for_height_mm(target_height):.1f} mm'
                          if target_height is not None else '--')
+            distance_text = ('separación fija punta-pallet' if
+                             self.cfg.fixed_pallet_gap_m is not None else
+                             'distancia cámara')
+            distance_cm = (self.cfg.fixed_pallet_gap_m if
+                           self.cfg.fixed_pallet_gap_m is not None else
+                           value.forward_m) * 100
+            lateral_text = ('' if self.cfg.fixed_pallet_gap_m is not None else
+                            f'lateral={value.lateral_m*1000:+.0f} mm; ')
+            backup_text = ('geometría respaldo desactivada' if
+                           self.cfg.fixed_pallet_gap_m is not None else
+                           f'altura visual respaldo={support_detail}')
             detail = (f'caso={self.level or "SIN_CLASIFICAR"}; '
                       f'horquillas={goal_text}; '
                       f'levantamiento={lift_text}; '
-                      f'distancia cámara={value.forward_m*100:.1f} cm; '
-                      f'lateral={value.lateral_m*1000:+.0f} mm; '
-                      f'altura visual respaldo={support_detail}{height_limit}')
+                      f'{distance_text}={distance_cm:.1f} cm; '
+                      f'{lateral_text}'
+                      f'{backup_text}'
+                      f'{height_limit}')
         else:
             detail = (f'caja={value.height_mm:.1f} mm; apoyo Z={support_detail}; '
                       f'borde franjas Z={value.bottom_z_mm:.1f} mm; '
@@ -566,7 +591,7 @@ class RealPickTrial(Node):
             if image is not None and stamp_seconds(image.header.stamp) > self.last_detector_stamp:
                 self.process_image(image, force=True)
             else:
-                self.get_logger().info('R: esperando imagen nueva y válida para confirmar distancia y caso')
+                self.get_logger().info('R: esperando imagen nueva y caso visual confirmado')
             return
         self.dispatch_pick()
 
@@ -615,14 +640,17 @@ class RealPickTrial(Node):
         else:
             goal.level = (PickBox.Goal.LEVEL_FLOOR if self.level == 'floor' else
                           PickBox.Goal.LEVEL_1)
-        goal.distance = float(self.measurement.forward_m)
+        goal.distance = float(self.cfg.fixed_pick_forward_m() if
+                              self.cfg.fixed_pallet_gap_m is not None else
+                              self.measurement.forward_m)
         self.pick_pending_at = None
         self.requested_level = None
         self.pick_phase = 'enviando meta a PickBox'
         self.publish('PICKING', f'Enviando PickBox nivel={self.level}; '
                  f'horquillas={goal.support_height_mm:.1f} mm; '
                  f'levantamiento=+{self.cfg.lift_travel_for_height_mm(goal.support_height_mm):.1f} mm; '
-                 f'distancia visual={goal.distance:.3f} m; origen={self.origin}')
+                 f'{"distancia fija" if self.cfg.fixed_pallet_gap_m is not None else "distancia visual"}'
+                 f'={goal.distance:.3f} m; origen={self.origin}')
         self.goal_future = self.action.send_goal_async(goal, feedback_callback=self.on_feedback)
         self.goal_future.add_done_callback(self.on_goal)
 

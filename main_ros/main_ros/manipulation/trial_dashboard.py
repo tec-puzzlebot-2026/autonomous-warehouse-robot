@@ -131,9 +131,11 @@ class Dashboard:
         self.camera_cases = cfg.camera_case_heights_mm is not None
         self.use_lidar = (cfg.require_lidar_for_forward or cfg.require_lidar_for_reverse or
                           cfg.carry_sensor == 'lidar')
-        self.required = ('Cámara', 'Info cámara', 'Encoders', 'Odometría',
+        self.required = ('Cámara', 'Encoders', 'Odometría',
                          'Altura', 'Estado elev.', 'Control FPGA', 'Operar',
                          'Bridge', 'Base', 'Mando elev.', 'Parada')
+        if cfg.fixed_pallet_gap_m is None:
+            self.required += ('Info cámara',)
         if self.camera_cases:
             self.required += ('Caso',)
         if self.use_lidar:
@@ -697,8 +699,14 @@ class Dashboard:
                  time.monotonic() - self.trial.live_face_at <= 3.0 else
                  self.trial.measurement if not self.trial.classical else None)
         if value is not None:
-            self._put(screen, 3, f'Cámara: distancia {value.forward_m*100:.1f} cm  lateral '
-                              f'{value.lateral_m*1000:+.0f} mm')
+            if self.cfg.fixed_pallet_gap_m is not None:
+                travel = self.cfg.fixed_pallet_gap_m + self.cfg.insertion_depth_m
+                self._put(screen, 3, f'Separación asumida punta-pallet: '
+                                  f'{self.cfg.fixed_pallet_gap_m*100:.1f} cm  |  '
+                                  f'avance odometría: {travel*100:.1f} cm')
+            else:
+                self._put(screen, 3, f'Cámara: distancia {value.forward_m*100:.1f} cm  lateral '
+                                  f'{value.lateral_m*1000:+.0f} mm')
             support = value.support_z_mm
             support_text = 'sin medir' if support is None else f'{support:+.1f} mm'
             if self.camera_cases:
@@ -708,9 +716,11 @@ class Dashboard:
                 target_text = f'{target:.1f} mm' if target is not None else '--'
                 lift_text = (f'+{self.cfg.lift_travel_for_height_mm(target):.1f} mm'
                              if target is not None else '--')
+                backup = ('geometría respaldo sin usar' if
+                          self.cfg.fixed_pallet_gap_m is not None else
+                          f'altura visual respaldo {support_text}')
                 self._put(screen, 4, f'Caso: {label}  |  horquillas {target_text}  |  '
-                                  f'subir {lift_text}  |  '
-                                  f'altura visual respaldo {support_text}')
+                                  f'subir {lift_text}  |  {backup}')
             else:
                 assumed_floor = (self.trial.live_assumed_floor if self.trial.classical else
                                  self.trial.assumed_floor)
@@ -732,7 +742,9 @@ class Dashboard:
             if self.camera_cases:
                 case = self.trial.fresh('support_case', 2.5)
                 label = case.data.strip() if case is not None else 'SIN_CLASIFICAR'
-                self._put(screen, 4, f'Caso: {label}  |  esperando distancia de cámara')
+                self._put(screen, 4, f'Caso: {label}  |  esperando cámara y caso visual'
+                                  if self.cfg.fixed_pallet_gap_m is not None else
+                                  f'Caso: {label}  |  esperando distancia de cámara')
         left = (('Base', 'Encoders', 'Odometría', 'Cámara', 'Info cámara',
                  'Caso', 'Control FPGA', 'Operar', 'Bridge') if self.camera_cases else
                 ('Base', 'Encoders', 'Odometría', 'Cámara', 'Info cámara',

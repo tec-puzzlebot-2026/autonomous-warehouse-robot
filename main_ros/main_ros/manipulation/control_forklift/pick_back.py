@@ -60,6 +60,7 @@ KICK_TURN_RADPS = 0.15
 MAX_KICKS = 6
 
 
+
 class PhysicalPickBack(Node):
     def __init__(self, cfg: PickConfig, level_mm: float, execute: bool, *, ros_args=None,
                  transform_provider=None, wait_for_ready=False, completion_check=None,
@@ -361,15 +362,19 @@ class PhysicalPickBack(Node):
                 self.detail = f'esperando caso visual {expected_case or "válido"}'
                 self.observations.clear()
                 return
-        image, info = self.fresh("image", .8, True), self.fresh("camera_info", 10.)
-        if image is None or info is None:
-            self.detail = "esperando RGB y camera_info"
+        fixed_gap = self.cfg.fixed_pallet_gap_m is not None
+        image = self.fresh("image", .8, True)
+        info = None if fixed_gap else self.fresh("camera_info", 10.)
+        if image is None or (not fixed_gap and info is None):
+            self.detail = ("esperando cámara" if fixed_gap else
+                           "esperando RGB y camera_info")
             return
         stamp = stamp_seconds(image.header.stamp)
         if stamp <= self.last_image_stamp:
             return
         self.last_image_stamp = stamp
-        if info.header.frame_id != image.header.frame_id or (info.width, info.height) != (image.width, image.height):
+        if not fixed_gap and (info.header.frame_id != image.header.frame_id or
+                              (info.width, info.height) != (image.width, image.height)):
             raise ValueError("camera_info no corresponde a la imagen")
         if abs(self.odom_metrics(odom)[3]) > .008:
             self.detail = "esperando base detenida"
@@ -383,48 +388,58 @@ class PhysicalPickBack(Node):
                 self.observations.clear()
                 return
             forward = self.cfg.ir1_forward_offset_m+ir_mm/1000.
-        frame = image_to_bgr(image)
-        rectified = self.cfg.image_topic.endswith("/image_rect")
-        if not rectified and any(info.d):
-            frame = cv2.undistort(frame, np.asarray(info.k, float).reshape(3, 3), np.asarray(info.d, float))
         bottom_z_mm = None
-        try:
-            camera = self.fixed_tf(image.header.frame_id, image.header.stamp)
-            if self.cfg.face_source == "classical":
-                intrinsic = ((info.p[0], info.p[5], info.p[2], info.p[6]) if rectified else
-                             (info.k[0], info.k[4], info.k[2], info.k[5]))
-                if self.cfg.camera_case_heights_mm is not None:
-                    measured, edges = measure_classical_distance(
-                        frame, intrinsic, camera, self.cfg)
-                else:
-                    measured, edges = measure_classical_face(
-                        frame, intrinsic, camera, self.cfg,
-                        require_feet=(self.expected_support_mm is not None or
-                                      self.expected_forward_m is None))
-                lateral, width, forward = measured.lateral_m, measured.width_m, measured.forward_m
-                if self.expected_forward_m is not None:
-                    if abs(forward - self.expected_forward_m) > .015:
-                        self.observations.clear()
-                        raise ValueError('la cara de la caja cambió desde la lectura guardada')
-                    bottom_z_mm = (measured.support_z_mm if self.expected_support_mm is not None and
-                                   self.cfg.camera_case_heights_mm is None
-                                   else self.cfg.floor_level_mm)
-                else:
-                    bottom_z_mm = measured.support_z_mm
-                box = (edges.left, edges.top, edges.right, edges.bottom)
-            else:
-                box = find_box(frame, self.cfg)
-                if box is None:
-                    raise ValueError("RGB sin caja E80 o detección ambigua; ajusta HSV")
-                lateral, width, forward = target_from_box(box, frame.shape, camera,
-                                                 (info.k[0], info.k[4], info.k[2], info.k[5]),
-                                                 forward, self.cfg)
-        except (ValueError, cv2.error) as exc:
-            self.detail = str(exc)
-            if self.cfg.face_source != 'classical':
+        box = None
+        if fixed_gap:
+            forward = self.cfg.fixed_pick_forward_m()
+            if (self.expected_forward_m is not None and
+                    abs(forward-self.expected_forward_m) > .001):
                 self.observations.clear()
-            return
-        if self.debug.get_subscription_count():
+                raise ValueError('la separación fija no coincide entre prueba y bridge')
+            lateral, width = 0.0, self.cfg.box_width_m
+            bottom_z_mm = self.cfg.floor_level_mm
+        else:
+            frame = image_to_bgr(image)
+            rectified = self.cfg.image_topic.endswith("/image_rect")
+            if not rectified and any(info.d):
+                frame = cv2.undistort(frame, np.asarray(info.k, float).reshape(3, 3), np.asarray(info.d, float))
+            try:
+                camera = self.fixed_tf(image.header.frame_id, image.header.stamp)
+                if self.cfg.face_source == "classical":
+                    intrinsic = ((info.p[0], info.p[5], info.p[2], info.p[6]) if rectified else
+                                 (info.k[0], info.k[4], info.k[2], info.k[5]))
+                    if self.cfg.camera_case_heights_mm is not None:
+                        measured, edges = measure_classical_distance(
+                            frame, intrinsic, camera, self.cfg)
+                    else:
+                        measured, edges = measure_classical_face(
+                            frame, intrinsic, camera, self.cfg,
+                            require_feet=(self.expected_support_mm is not None or
+                                          self.expected_forward_m is None))
+                    lateral, width, forward = measured.lateral_m, measured.width_m, measured.forward_m
+                    if self.expected_forward_m is not None:
+                        if abs(forward - self.expected_forward_m) > .015:
+                            self.observations.clear()
+                            raise ValueError('la cara de la caja cambió desde la lectura guardada')
+                        bottom_z_mm = (measured.support_z_mm if self.expected_support_mm is not None and
+                                       self.cfg.camera_case_heights_mm is None
+                                       else self.cfg.floor_level_mm)
+                    else:
+                        bottom_z_mm = measured.support_z_mm
+                    box = (edges.left, edges.top, edges.right, edges.bottom)
+                else:
+                    box = find_box(frame, self.cfg)
+                    if box is None:
+                        raise ValueError("RGB sin caja E80 o detección ambigua; ajusta HSV")
+                    lateral, width, forward = target_from_box(box, frame.shape, camera,
+                                                     (info.k[0], info.k[4], info.k[2], info.k[5]),
+                                                     forward, self.cfg)
+            except (ValueError, cv2.error) as exc:
+                self.detail = str(exc)
+                if self.cfg.face_source != 'classical':
+                    self.observations.clear()
+                return
+        if box is not None and self.debug.get_subscription_count():
             annotated = frame.copy()
             x1, y1, x2, y2 = map(int, box)
             cv2.rectangle(annotated, (x1, y1), (x2-1, y2-1), (0, 255, 0), 2)
@@ -525,9 +540,15 @@ class PhysicalPickBack(Node):
                 ir2_note = f"IR2 difiere {1000*difference:+.0f} mm"
         self.origin = (odom.pose.pose.position.x, odom.pose.pose.position.y,
                        yaw(odom.pose.pose.orientation))
-        detail = (f"caja {self.target_forward:.3f} m; lateral {1000*self.target_lateral:+.0f} mm; "
-                  f"ancho RGB {1000*width:.0f} mm; inserción elevador {self.insert_height_mm:.1f} mm; "
-                  f"sube +{self.transport_height_mm-self.insert_height_mm:.1f} mm; {ir2_note}")
+        if fixed_gap:
+            detail = (f"separación fija punta-pallet {self.cfg.fixed_pallet_gap_m*100:.1f} cm; "
+                      f"avance por odometría {insert_travel*100:.1f} cm; "
+                      f"inserción elevador {self.insert_height_mm:.1f} mm; "
+                      f"sube +{self.transport_height_mm-self.insert_height_mm:.1f} mm")
+        else:
+            detail = (f"caja {self.target_forward:.3f} m; lateral {1000*self.target_lateral:+.0f} mm; "
+                      f"ancho RGB {1000*width:.0f} mm; inserción elevador {self.insert_height_mm:.1f} mm; "
+                      f"sube +{self.transport_height_mm-self.insert_height_mm:.1f} mm; {ir2_note}")
         if not self.execute:
             self.announce("diagnostico", detail)
             return
