@@ -2,18 +2,22 @@
 # ROS 2 parameter file format: each block is "node: ros__parameters".
 # Used by the launch file (static TF + detector), take_sample, and analyze_aruco_errors.
 
-# Setup measured using a tape measure: camera_link (optical center) relative to base_link
-# (center of the wheel axle).
-# !!! Re-measure x (wheel axle -> lens, in the forward direction), y, z (lens height
-# !!! minus wheel axle height), and pitch; then update the values ​​below and for marker_height.
+# camera_link (optical center) relative to base_link (center of the wheel axle).
+# 2026-12-07: the camera fell and was put back (its pitch, yaw and focus changed). These
+# values are aruco_error_analysis's "Position of the ArUco" solution from 5 samples of
+# ArUco 21 (0.40-0.80 m). They also absorb the +4.8 % distance scale of the new focus
+# (x and z are not tape values): use the six together, never only some of them. After a
+# new intrinsic calibration, take the samples again and replace all six.
+# Before the fall (tape measure): x 0.0727, y 0.0002, z 0.1950, roll -0.0157,
+# pitch 0.2634, yaw 0.0512.
 camera_mount:
   ros__parameters:
-    x: 0.0727       # m, forward (0.098 (front lens) - 0.0025 (remaining distance to optical center) m ) | (9.8 cm - 0.25 cm) = 9.55 cm 
-    y: 0.0002         # m, left (+11.05 cm (left wheel axle tip to robot / axle center) - +10 cm (left wheel axle to camera center))) = 1.05 cm
-    z: 0.1950       # m, (H_camera 0.26 (default / max / up forklift height) @ 0° pitch) - H_wheel_axle 0.047 = 0.213 m | (26.0 cm - 4.7 cm) = 21.3 cm  /  25.5 cm (lower barrel height)
-    roll: -0.0157      # rad
-    pitch: 0.2634     # rad (+ = camera facing down) 10° / π/18 / 0.1745 rad
-    yaw: 0.0512       # rad (approx 5° = 0.087 rad)
+    x: 0.0057       # m, forward
+    y: 0.0353       # m, left
+    z: 0.1547       # m, above the wheel axle
+    roll: -0.0315   # rad
+    pitch: 0.2069   # rad (+ = camera facing down), 11.9 deg
+    yaw: -0.0961    # rad, -5.5 deg
 
 aruco_detector:
   ros__parameters:
@@ -21,7 +25,7 @@ aruco_detector:
     camera_info_topic: /camera/camera_info
     use_rectified: true
     dictionary: DICT_ARUCO_ORIGINAL   # identified using the used ArUco markers ID 5, 7, 13, 21, 37
-# Side length of the outer BLACK SQUARE, measured with a caliper/ruler in meters. 
+# Side length of the outer BLACK SQUARE, measured with a caliper/ruler in meters.
 # In the photo, the black square measures ~78% of the paper: if the paper is 11 cm,
 # the black square measures ~8.6 cm. Measure it! A 10% error here = 10% error in distances.
     per_marker_ids: [5, 7, 13, 21, 37]
