@@ -62,6 +62,7 @@ from rclpy.node import Node
 from std_msgs.msg import Bool, Float64, String
 from warehouse_msgs.action import PickBox, SetDownBox
 from main_ros.manipulation.real_pick_trial_core import valid_trial_goal_support
+from main_ros.control.direct_exec import run_argv
 
 LEVELS = {PickBox.Goal.LEVEL_FLOOR: 'floor', PickBox.Goal.LEVEL_1: 'first',
           PickBox.Goal.LEVEL_MEASURED: 'measured'}
@@ -199,6 +200,15 @@ class ForkliftBridge(Node):
                              'level yet (floor and the 20 mm shelf only)')
             self.get_logger().warn(f'PickBox {g.box_id}: ' + result.reason)
             return result
+        lift = str(getattr(self, 'status', {}).get('lift') or '')
+        if lift.startswith('FAULT'):
+            # the lift lost its reference (forklift_operate stops publishing the height):
+            # pick_back would only wait for it; say why at once
+            goal_handle.succeed()
+            result.success = False
+            result.reason = f'lift {lift} (restart the forklift: X, then S)'
+            self.get_logger().warn(f'PickBox {g.box_id}: ' + result.reason)
+            return result
         expected_forward = None
         expected_support = None
         if (self.case_heights is not None and g.box_id != 'real_pick_trial'
@@ -223,7 +233,7 @@ class ForkliftBridge(Node):
                 return self.finish_pick(goal_handle, g, result, 'measured', None,
                                         expected_support)
             finally:
-                self.case_enable_pub.publish(Bool(data=False))
+                self.safe_publish(self.case_enable_pub, Bool(data=False))
         if level == 'measured':
             expected_support = float(g.support_height_mm)
             if (self.pick_cfg.get('face_source') != 'classical' or
@@ -274,8 +284,9 @@ class ForkliftBridge(Node):
     def run_pick(self, goal_handle, box_id, level, expected_forward=None,
                  expected_support=None):
         self.status.update(phase='starting pick_back', result=None)
-        cmd = ['ros2', 'run', 'main_ros', 'forklift_pick_back', '--config', self.cfg_file,
-               '--level', level, '--execute']
+        # the executable itself, not `ros2 run` (no wrapper process on the 2 GB Jetson)
+        cmd = run_argv('main_ros', 'forklift_pick_back',
+                       ['--config', self.cfg_file, '--level', level, '--execute'])
         if expected_forward is not None:
             cmd += ['--expected-forward-m', f'{expected_forward:.6f}']
         if expected_support is not None:
@@ -310,7 +321,15 @@ class ForkliftBridge(Node):
                 time.sleep(0.05)
         finally:
             self.relaying = False
-            self.base_pub.publish(Twist())          # the base stops whatever happened
+            self.safe_publish(self.base_pub, Twist())   # the base stops whatever happened
+
+    def safe_publish(self, pub, msg):
+        """Publish unless the node is shutting down (Ctrl+C / X during a pick: rclpy
+        has already destroyed the publisher, and the error would hide the real one)."""
+        try:
+            pub.publish(msg)
+        except Exception:                           # noqa: BLE001 - InvalidHandle
+            pass
 
     def interrupt(self, proc):
         try:

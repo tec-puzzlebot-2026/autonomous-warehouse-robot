@@ -14,6 +14,7 @@
   "fork_clearance_mm": 3,
   "insertion_depth_m": 0.075,
   "fixed_pallet_gap_m": 0.11,
+  "lift_stall_accept_mm": 8.0,
   "lift_travel_mm": 50,
   "min_pick_distance_m": 0.225,
   "max_pick_distance_m": 0.368,

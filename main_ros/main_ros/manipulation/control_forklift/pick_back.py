@@ -11,6 +11,7 @@ import argparse
 from collections import deque
 import json
 import math
+import re
 import signal
 import sys
 import time
@@ -174,6 +175,8 @@ class PhysicalPickBack(Node):
             if msg.data.startswith("GOAL_SENT "):
                 self.lift_ack = msg.data.split()[1] == f"{self.lift_goal:.2f}"
             if msg.data.startswith(("FAULT", "GOAL_NOT_REACHED")) and not self.finished:
+                if self.stall_close_enough(msg.data):
+                    return
                 self.abort("elevador: " + msg.data)
 
     def announce(self, phase, detail):
@@ -289,9 +292,40 @@ class PhysicalPickBack(Node):
         if not self.finished:
             self.announce("abortado", reason)
 
+    STALL_RE = re.compile(r"meta=(-?[\d.]+) mm, objetivo=(-?\d+), encoder=(-?\d+), "
+                          r"error=(-?\d+) cuentas")
+
+    def stall_close_enough(self, text):
+        """GOAL_NOT_REACHED while lifting the box, at most lift_stall_accept_mm short of
+        the goal: the box is up (the motor stalls under its weight near the end), so the
+        pick goes on as if the lift had arrived."""
+        if text.startswith("FAULT"):
+            return False
+        accept = float(getattr(self.cfg, "lift_stall_accept_mm", 0.0) or 0.0)
+        if getattr(self, "lift_stall_ok", False):
+            return True
+        if accept <= 0 or self.phase != "levantando" or \
+                not text.startswith("GOAL_NOT_REACHED"):
+            return False
+        m = self.STALL_RE.search(text)
+        if m is None:
+            return False
+        meta, target, err = float(m.group(1)), int(m.group(2)), int(m.group(4))
+        if target <= 0 or meta <= 0:
+            return False
+        short_mm = abs(err) * meta / target
+        if short_mm > accept:
+            return False
+        self.lift_stall_ok = True
+        self.get_logger().warn(f"elevador detenido {short_mm:.1f} mm bajo la meta "
+                               f"({meta:.1f} mm): se acepta como levantado "
+                               f"(lift_stall_accept_mm {accept:g})")
+        return True
+
     def lift_command(self, height_mm):
         if not 0 <= height_mm <= self.cfg.lift_max_height_mm:
             raise ValueError("Meta de elevador fuera de carrera")
+        self.lift_stall_ok = False
         self.lift_goal, self.lift_ack = height_mm, False
         self.lift_sent_at = self._now()
         self.lift_sent_seq = self.seq
@@ -299,6 +333,13 @@ class PhysicalPickBack(Node):
 
     def lift_arrived(self):
         state, height = self.fresh("lift_state", .8), self.fresh("height", .8)
+        if getattr(self, "lift_stall_ok", False):
+            # stalled close below the goal (stall_close_enough): stopped is arrived
+            accept = float(self.cfg.lift_stall_accept_mm)
+            return (state is not None and
+                    state.data.startswith(("GOAL_NOT_REACHED", "STOPPED", "READY_STOPPED")) and
+                    height is not None and math.isfinite(height.data) and
+                    self.lift_goal - accept - self.cfg.lift_tolerance_mm <= height.data)
         return (self.lift_ack and state is not None and state.data == "ARRIVED" and
                 self.arrival_seq.get("lift_state", 0) > self.lift_sent_seq and
                 height is not None and self.arrival_seq.get("height", 0) > self.lift_sent_seq and
@@ -699,7 +740,8 @@ class PhysicalPickBack(Node):
             return
         if not math.isfinite(height.data):
             raise ValueError("Altura del elevador no finita")
-        if state.data.startswith(("FAULT", "GOAL_NOT_REACHED")):
+        if state.data.startswith(("FAULT", "GOAL_NOT_REACHED")) and \
+                not self.stall_close_enough(state.data):
             self.abort("elevador: " + state.data)
             return
         if self.phase == "observando" and state.data not in ("READY_STOPPED", "ARRIVED"):

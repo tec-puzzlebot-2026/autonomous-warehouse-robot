@@ -290,3 +290,9 @@ def test_stuck_near_the_entrance_backs_out_before_waiting():
     assert not went and drives == [-0.10] and awaited[0][2] == 'out of the trailer'
     awaited[0][0]()                                   # backed out: now wait (DELIVER_GO)
     assert held and held[0][1] == 'DELIVER_GO'
+
+
+def test_a_lift_fault_stops_the_pick_retries_for_the_operator():
+    c, went, held, awaited, drives = _dock_core(None, None)
+    c._pick_failed('box_01 PickBox: lift FAULT: Falla FPGA: encoder=-1438')
+    assert held and 'FAULT' in held[0][0] and held[0][1] == 'BOX_LOOK' and not awaited

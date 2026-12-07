@@ -57,6 +57,10 @@ class PickConfig:
     carry_sensor: str = "ir"
     allow_vertical_crop: bool = False
     lift_tolerance_mm: float = 3.0
+    # A lift that stalls under the box's weight close to its lifting goal (the FPGA's
+    # "Encoder sin avance": GOAL_NOT_REACHED, e.g. 45-48 of 50 mm) counts as lifted when
+    # it is at most this far short [mm]; 0 = every stall aborts the pick (as before).
+    lift_stall_accept_mm: float = 0.0
     check_ir_during_insertion: bool = True
     min_reverse_speed_mps: float = .020
     # slowest forward command while inserting: the simulated base does not move below

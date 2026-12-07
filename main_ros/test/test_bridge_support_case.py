@@ -157,3 +157,10 @@ def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():
     assert abs(drive - 0.185) < 1e-6 and 0.04 <= inside <= 0.10
     assert abs(restock['robot_front_x'] - cfg.fork_reach_m) < 0.005
     assert all(v == 50.0 for v in cfg.camera_case_lift_travel_mm.values())
+
+
+def test_a_lift_in_fault_fails_the_pick_at_once():
+    b = _bridge('PISO')
+    b.status = {'lift': 'FAULT: Falla FPGA: encoder sin avance; encoder=-1438'}
+    res = b.execute_pick(_Goal(level=0))
+    assert not res.success and 'FAULT' in res.reason and b.calls == []
