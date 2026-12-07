@@ -103,8 +103,11 @@ def _bridge(case=None, case_wait=0.3):
                   'min_pick_distance_m': 0.225, 'max_pick_distance_m': 0.368}
     b.lock = threading.Lock()
     b.calls = []
-    b.run_pick = lambda gh, box, level, fwd=None, sup=None: (
-        b.calls.append((level, fwd, sup)) or (True, '', False))
+    def run_pick(gh, box, level, fwd=None, sup=None):
+        # pick_back reads /forklift/support_case too: the classifier must still be on
+        b.calls.append((level, fwd, sup, b.enables[-1] if b.enables else None))
+        return True, '', False
+    b.run_pick = run_pick
     b.get_logger = lambda: types.SimpleNamespace(info=lambda *_: None, warn=lambda *_: None)
     return b
 
@@ -112,14 +115,15 @@ def _bridge(case=None, case_wait=0.3):
 def test_mission_floor_goal_on_a_rack_case_lifts_to_the_rack_height():
     b = _bridge('RACK')
     res = b.execute_pick(_Goal(level=0))
-    assert res.success and b.calls == [('measured', None, 28.5)]
+    assert res.success and b.calls == [('measured', None, 28.5, True)]
     assert b.enables[0] is True and b.enables[-1] is False   # classifier only meanwhile
 
 
 def test_mission_first_goal_on_the_floor_case_uses_zero():
     b = _bridge('PISO')
     assert b.execute_pick(_Goal(level=1)).success
-    assert b.calls == [('measured', None, 0.0)]
+    assert b.calls == [('measured', None, 0.0, True)]
+    assert b.enables[-1] is False
 
 
 def test_no_stable_case_fails_without_moving():
@@ -135,7 +139,7 @@ def test_the_trial_keeps_its_own_path():
     g = _Goal(level=0, box_id='real_pick_trial')
     g.request.distance = 0.30
     assert b.execute_pick(g).success
-    assert b.calls == [('floor', 0.30, None)]
+    assert b.calls == [('floor', 0.30, None, None)]
 
 
 def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():

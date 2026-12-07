@@ -215,3 +215,43 @@ def test_a_fast_measurement_decides_right_away():
     c, state, decided = _look_core((0.0, 0.0, 0.0))
     c._tick_BOX_LOOK(1.0)
     assert decided == [('far', (0.0, 0.0, 0.0))]
+
+
+# ── a NEEDS_ODOM phase entered while the odometry is stale (run of 2026-12-07) ──
+def _phase_core(odom):
+    from main_ros.restock import restock_core as RC
+    import test_restock_real_run3 as R3
+    c = R3.bare_core()
+    state = {'odom': odom}
+    c.p.odom_pose = lambda: state['odom']
+    c.p.slam_pose = lambda: state['odom']
+    c.p.now = lambda: state.get('t', 0.0)
+    c.phase, c.wait = 'BOX_LOOK', None
+    c.paused = c.error = c.done = False
+    entered, looks = [], []
+    c._enter_BOX_ROLL = lambda a_goal, then='pick': entered.append((a_goal, c._odom()))
+    c._enter_BOX_LOOK = lambda stage='far', extended=False: looks.append(stage)
+    c._crosscheck = c._watch_drop_zone = c._show_zones = lambda *a, **k: None
+    return RC, c, state, entered, looks
+
+
+def test_box_roll_waits_for_fresh_odometry_instead_of_crashing():
+    RC, c, state, entered, looks = _phase_core(None)
+    c._goto('BOX_ROLL', a_goal=0.30)              # was: TypeError on None
+    assert entered == [] and c.phase == 'BOX_ROLL'
+    state['t'] = 1.0
+    c.tick()
+    assert entered == []
+    state['odom'] = (0.0, 0.0, 0.0)               # the callbacks caught up
+    state['t'] = 1.5
+    c.tick()
+    assert entered == [(0.30, (0.0, 0.0, 0.0))]
+
+
+def test_box_roll_without_odometry_for_pose_wait_s_looks_again():
+    RC, c, state, entered, looks = _phase_core(None)
+    c._goto('BOX_ROLL', a_goal=0.30)
+    state['t'] = c.s.pose_wait_s + 0.1
+    c.tick()
+    assert entered == [] and c.phase == 'BOX_LOOK' and looks == ['near']
+    assert any('no fresh odometry for BOX_ROLL' in e for e in c.events)

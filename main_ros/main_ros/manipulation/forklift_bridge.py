@@ -159,22 +159,19 @@ class ForkliftBridge(Node):
         last = ''
         start = time.monotonic()
         self.case = ('', 0.0)                 # only a case seen after this request counts
-        try:
-            n = 0
-            while time.monotonic() < deadline:
-                if n % 10 == 0:               # every 0.5 s (a classifier that started late)
-                    self.case_enable_pub.publish(Bool(data=True))
-                n += 1
-                if goal_handle.is_cancel_requested:
-                    return None, 'canceled'
-                label, at = self.case
-                if label in self.case_heights and at >= start and \
-                        time.monotonic() - at <= fresh_s:
-                    return label, ''
-                last = label if time.monotonic() - at <= fresh_s else ''
-                time.sleep(0.05)
-        finally:
-            self.case_enable_pub.publish(Bool(data=False))
+        n = 0
+        while time.monotonic() < deadline:
+            if n % 10 == 0:                   # every 0.5 s (a classifier that started late)
+                self.case_enable_pub.publish(Bool(data=True))
+            n += 1
+            if goal_handle.is_cancel_requested:
+                return None, 'canceled'
+            label, at = self.case
+            if label in self.case_heights and at >= start and \
+                    time.monotonic() - at <= fresh_s:
+                return label, ''
+            last = label if time.monotonic() - at <= fresh_s else ''
+            time.sleep(0.05)
         seen = f'last "{last}"' if last else 'no /forklift/support_case (forklift_support_case?)'
         return None, f'no stable support case in {self.case_wait:.0f} s ({seen})'
 
@@ -207,21 +204,26 @@ class ForkliftBridge(Node):
         if (self.case_heights is not None and g.box_id != 'real_pick_trial'
                 and level in ('floor', 'first')):
             # A mission goal on the three-case config: the camera case decides the forks.
-            label, why = self.wait_support_case(goal_handle)
-            if label is None:
-                if why == 'canceled':
-                    goal_handle.canceled()
-                    result.success, result.reason = False, 'canceled'
+            # The classifier (--on-demand) stays on for the whole pick: pick_back checks
+            # the same /forklift/support_case before it moves ("esperando caso visual").
+            try:
+                label, why = self.wait_support_case(goal_handle)
+                if label is None:
+                    if why == 'canceled':
+                        goal_handle.canceled()
+                        result.success, result.reason = False, 'canceled'
+                        return result
+                    goal_handle.succeed()
+                    result.success, result.reason = False, why
+                    self.get_logger().warn(f'PickBox {g.box_id}: ' + why)
                     return result
-                goal_handle.succeed()
-                result.success, result.reason = False, why
-                self.get_logger().warn(f'PickBox {g.box_id}: ' + why)
-                return result
-            expected_support = float(self.case_heights[label])
-            self.get_logger().info(f'PickBox {g.box_id}: asked {level}, camera case {label}: '
-                                   f'forks to {expected_support:g} mm')
-            level = 'measured'
-            return self.finish_pick(goal_handle, g, result, level, None, expected_support)
+                expected_support = float(self.case_heights[label])
+                self.get_logger().info(f'PickBox {g.box_id}: asked {level}, camera case '
+                                       f'{label}: forks to {expected_support:g} mm')
+                return self.finish_pick(goal_handle, g, result, 'measured', None,
+                                        expected_support)
+            finally:
+                self.case_enable_pub.publish(Bool(data=False))
         if level == 'measured':
             expected_support = float(g.support_height_mm)
             if (self.pick_cfg.get('face_source') != 'classical' or

@@ -110,8 +110,10 @@ modes:
       # /vision/overlay (everything the robot sees: detectors, QR, ArUco) at 5 frames a
       # second: it draws only while Foxglove shows it, and 15 cost ~8 % of a core.
       overlay_rate_hz: 5.0
-      # Camera frames per second.
-      camera_fps: 15
+      # Camera frames per second. 10: every image subscriber (vision_gpu, the overlay,
+      # the QR reader, pick_back, the support case) decodes a third fewer frames; the
+      # models run at 2-5 Hz and the overlay at 5, so nothing sees less. 15 if needed.
+      camera_fps: 10
       scan_raw: /laser_scan                 # RPLidar (sllidar_ros2, started by robot_bringup)
       cmd_vel_in: /cmd_vel_in               # through the velocity relay (limits, timeout)
       # The RPLidar is mounted with its 0 deg pointing backwards: laser_joint yaw = 180 deg.

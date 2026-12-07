@@ -92,6 +92,11 @@ RESUME_AT = {
 }
 # SET_DOWN restarts itself (the box is still held), see _enter_SET_DOWN.
 
+# Phases whose start places the robot on the face line by odometry: entered only with a
+# fresh odometry pose (a busy Jetson can hold the odometry callbacks back for a few
+# seconds). Without one they wait up to pose_wait_s, then look at the box again.
+NEEDS_ODOM = ('BOX_MOVE', 'BOX_ROLL')
+
 # Phases in which Planisferio and the EKF are compared (the robot drives on the map).
 CROSSCHECK = ('PATROL_GO', 'RESUME_GO', 'APPROACH', 'INSPECT_GO', 'DELIVER_GO', 'SURVEY_GO',
               'OPENING_GO')
@@ -571,6 +576,8 @@ class RestockCore:
                     self._watch_sendero_leg(now)
             elif self.phase in ('OPENING_GO', 'DELIVER_GO') and self.wait is not None:
                 self._watch_opening_leg(now)
+        elif 'odom_wait_until' in self.ph:
+            self._tick_odom_wait(now)
         else:
             handler = getattr(self, '_tick_' + self.phase, None)
             if handler is not None:
@@ -635,9 +642,30 @@ class RestockCore:
         self.phase = phase
         self.ph = {'t0': self.p.now(), '_args': args}
         self.wait = None
+        if phase in NEEDS_ODOM and self._odom() is None:
+            self.ph['odom_wait_until'] = self.p.now() + self.s.pose_wait_s
+            self.detail = f'{phase}: waiting for fresh odometry'
+            return
         enter = getattr(self, '_enter_' + phase, None)
         if enter is not None:
             enter(**args)
+
+    def _tick_odom_wait(self, now):
+        """A NEEDS_ODOM phase entered without a fresh odometry pose: start it once the
+        odometry is back, or look at the box again after pose_wait_s."""
+        if self._odom() is not None:
+            self.ph.pop('odom_wait_until')
+            enter = getattr(self, '_enter_' + self.phase, None)
+            if enter is not None:
+                enter(**self.ph['_args'])
+            return
+        if now >= self.ph['odom_wait_until']:
+            ages = getattr(self.p, 'pose_ages', lambda: {})()
+            age = ', '.join(f'{k} {v:.1f} s old' if v is not None else f'{k} none'
+                            for k, v in ages.items())
+            box = self.box.id if self.box else '-'
+            self._event(f'{box}: no fresh odometry for {self.phase} ({age}): looking again')
+            self._goto('BOX_LOOK', stage='near' if self.phase == 'BOX_ROLL' else 'far')
 
     def _await(self, handle, timeout, ok, fail, what, nav=False):
         """Wait for a motion / action handle; then ok() or fail(reason). nav: a Sendero
@@ -2772,8 +2800,11 @@ class RestockCore:
         if self._vision_mode() and self.dock.get('line') is not None:
             # back to the pre-pose along the face line, measure again, roll in again
             odom = self._odom()
-            a, _, _ = BD.line_coords(odom, self.dock['line'])
-            back = max(0.0, self._a_goal(self.s.dock_pre_gap) - a)
+            if odom is not None:
+                a, _, _ = BD.line_coords(odom, self.dock['line'])
+                back = max(0.0, self._a_goal(self.s.dock_pre_gap) - a)
+            else:                    # no fresh odometry: from the hand-off it stood at
+                back = max(0.0, self.s.dock_pre_gap - self.s.dock_handoff_gap)
             self.dock.update(moves=0, gap=None)
 
             def look():
