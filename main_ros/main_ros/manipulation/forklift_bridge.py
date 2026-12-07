@@ -59,7 +59,7 @@ from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
-from std_msgs.msg import Float64, String
+from std_msgs.msg import Bool, Float64, String
 from warehouse_msgs.action import PickBox, SetDownBox
 from main_ros.manipulation.real_pick_trial_core import valid_trial_goal_support
 
@@ -111,6 +111,9 @@ class ForkliftBridge(Node):
         if self.case_heights is not None:
             self.create_subscription(String, '/forklift/support_case', self.on_case, 10,
                                      callback_group=group)
+        # forklift_support_case --on-demand classifies only while this is true (during
+        # the wait for the case): it does not decode camera images the rest of the time
+        self.case_enable_pub = self.create_publisher(Bool, '/forklift/support_case/enable', 10)
         self.lock = threading.Lock()
         ActionServer(self, PickBox, '/forklift/pick_box', self.execute_pick,
                      callback_group=group, goal_callback=self.accept,
@@ -154,14 +157,24 @@ class ForkliftBridge(Node):
         deadline = time.monotonic() + self.case_wait
         self.feedback(goal_handle, PickBox, 'waiting for the support case (camera)')
         last = ''
-        while time.monotonic() < deadline:
-            if goal_handle.is_cancel_requested:
-                return None, 'canceled'
-            label, at = self.case
-            if label in self.case_heights and time.monotonic() - at <= fresh_s:
-                return label, ''
-            last = label if time.monotonic() - at <= fresh_s else ''
-            time.sleep(0.05)
+        start = time.monotonic()
+        self.case = ('', 0.0)                 # only a case seen after this request counts
+        try:
+            n = 0
+            while time.monotonic() < deadline:
+                if n % 10 == 0:               # every 0.5 s (a classifier that started late)
+                    self.case_enable_pub.publish(Bool(data=True))
+                n += 1
+                if goal_handle.is_cancel_requested:
+                    return None, 'canceled'
+                label, at = self.case
+                if label in self.case_heights and at >= start and \
+                        time.monotonic() - at <= fresh_s:
+                    return label, ''
+                last = label if time.monotonic() - at <= fresh_s else ''
+                time.sleep(0.05)
+        finally:
+            self.case_enable_pub.publish(Bool(data=False))
         seen = f'last "{last}"' if last else 'no /forklift/support_case (forklift_support_case?)'
         return None, f'no stable support case in {self.case_wait:.0f} s ({seen})'
 

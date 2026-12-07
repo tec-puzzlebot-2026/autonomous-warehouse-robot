@@ -20,9 +20,9 @@ One run, four stages; after each one the monitor waits for a key (S next, K skip
     start_pose:=origin | x,y,yaw     with map:=, the robot's pose is sent for you
     restock_only:=true               with map:=, straight on to stages 3 and 4
     vision_debug:=true               every detector on the whole mission (/vision/overlay)
-    debug:=true                      real robot: the debugging scripts too (vision_overlay,
-                                     forklift_diag, the top capture); off by default to
-                                     keep the 2 GB Jetson's RAM and CPU for the mission
+    debug:=true                      real robot: the debugging scripts too (forklift_diag,
+                                     the top capture); off by default to keep the 2 GB
+                                     Jetson's RAM and CPU for the mission
     odom_source:=laser               real robot: rf2o LiDAR odometry instead of the wheels
     forklift:=real | nofork          real robot: the real lift (default) or no lift
                                      (pick / set-down only wait 2 s; placeholder = nofork)
@@ -112,8 +112,8 @@ def generate_launch_description():
                               description='every detector (ArUco, logos, boxes, QR) on the '
                               'whole mission: all of them on /vision/overlay'),
         DeclareLaunchArgument('debug', default_value='false',
-                              description='true = the debugging scripts too: vision_overlay, '
-                              'forklift_diag, the top capture (real robot: off by default)'),
+                              description='true = the debugging scripts too: forklift_diag, '
+                              'the top capture (real robot: off by default)'),
         DeclareLaunchArgument('forklift', default_value='',
                               description='real robot: real (the lift, default) | nofork '
                               '(no lift: pick and set-down only wait 2 s); '

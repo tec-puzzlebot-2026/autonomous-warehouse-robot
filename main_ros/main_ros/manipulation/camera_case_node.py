@@ -12,7 +12,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.utilities import remove_ros_args
 from sensor_msgs.msg import Image
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 
 from .control_forklift.support_case import SIN_CLASIFICAR, classify_image
 
@@ -35,8 +35,10 @@ def image_to_bgr(message):
 
 
 class CameraCaseNode(Node):
-    def __init__(self, image_topic, rate_hz):
+    def __init__(self, image_topic, rate_hz, on_demand=False):
         super().__init__("forklift_camera_case")
+        self.image_topic = image_topic
+        self.image_sub = None
         self.rate_interval = 1.0 / rate_hz
         self.last_processed = 0.0
         self.last_image = 0.0
@@ -44,10 +46,32 @@ class CameraCaseNode(Node):
         self.current = SIN_CLASIFICAR
         self.history = deque(maxlen=7)
         self.publisher = self.create_publisher(String, "/forklift/support_case", 10)
-        self.create_subscription(Image, image_topic, self.on_image,
-                                 qos_profile_sensor_data)
+        # on_demand: the camera images (decoded in Python, ~15 a second) only while
+        # the forklift bridge asks for the case, during a pick (the 2 GB Jetson)
+        self.on_demand = on_demand
+        if on_demand:
+            self.create_subscription(Bool, "/forklift/support_case/enable",
+                                     self.on_enable, 10)
+        else:
+            self.subscribe(True)
         self.create_timer(0.2, self.check_camera)
-        self.get_logger().info("Clasificando solo por imagen: " + image_topic)
+        self.get_logger().info("Clasificando solo por imagen: " + image_topic
+                               + (" (solo cuando se pide)" if on_demand else ""))
+
+    def subscribe(self, on):
+        if on and self.image_sub is None:
+            self.image_sub = self.create_subscription(Image, self.image_topic, self.on_image,
+                                                      qos_profile_sensor_data)
+        elif not on and self.image_sub is not None:
+            self.destroy_subscription(self.image_sub)
+            self.image_sub = None
+
+    def on_enable(self, msg):
+        if bool(msg.data) != (self.image_sub is not None):
+            self.get_logger().info("Clasificación activada" if msg.data
+                                   else "Clasificación en pausa")
+            self.history.clear()
+            self.subscribe(bool(msg.data))
 
     def publish(self, label, now):
         changed = label != self.current
@@ -92,12 +116,14 @@ def main():
     parser = argparse.ArgumentParser(description="Clasifica piso, rack o plataforma usando solo cámara")
     parser.add_argument("--image-topic", default="/camera/image_rect")
     parser.add_argument("--rate-hz", type=float, default=5.0)
+    parser.add_argument("--on-demand", action="store_true",
+                        help="imágenes solo mientras /forklift/support_case/enable es true")
     cli = sys.argv
     args = parser.parse_args(remove_ros_args(cli)[1:])
     if not 0 < args.rate_hz <= 30:
         parser.error("--rate-hz debe estar entre 0 y 30")
     rclpy.init(args=cli)
-    node = CameraCaseNode(args.image_topic, args.rate_hz)
+    node = CameraCaseNode(args.image_topic, args.rate_hz, args.on_demand)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:

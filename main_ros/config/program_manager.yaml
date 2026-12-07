@@ -16,8 +16,7 @@
 #                   installed package; set models_dir under a mode to use another one)
 #   + every key under modes.<mode>.placeholders (topics, model files: a bare file
 #     name is looked up in {models_dir})
-#   {debug_tools}   on | off: the debugging scripts (vision_overlay, forklift_diag, the
-#                   top capture). Real robot: off (the 2 GB Jetson ran out of RAM and CPU
+#   {debug_tools}   on | off: the debugging scripts (forklift_diag, the top capture). Real robot: off (the 2 GB Jetson ran out of RAM and CPU
 #                   with them); on with debug:=true (or vision_debug:=true) at launch.
 #
 # A "ros2 run PKG EXE ..." command is started as <prefix>/lib/PKG/EXE directly: the
@@ -41,7 +40,8 @@ modes:
     placeholders:
       scan_raw: /laser_scan                 # the LiDAR
       cmd_vel_in: /cmd_vel                  # velocity commands (Sendero, Frontera, restock)
-      debug_tools: "on"                     # the Spark has the memory: overlay always on
+      debug_tools: "on"                     # the Spark has the memory
+      overlay_rate_hz: 15.0                 # /vision/overlay frames per second
       # The sim forklift does not turn in place below ~0.8 rad/s (0.8 jerky, 1.0 smooth):
       # restocking's own turns start at this (restock.yaml turn_min_speed otherwise).
       turn_min_speed: 1.0
@@ -105,11 +105,13 @@ modes:
     placeholders:
       # Debugging scripts off: the run of 2026-12-07 had the RAM full (1.78 of 1.95 GB,
       # 1 GB in swap) and all four cores at 100 %: stale poses, ssh dropped, spins.
-      # debug:=true at launch turns vision_overlay, forklift_diag and perf_top on.
+      # debug:=true at launch turns forklift_diag and perf_top on.
       debug_tools: "off"
-      # Camera frames per second (the detectors use 2-5; 15 cost CPU in the camera and in
-      # every image subscriber for nothing).
-      camera_fps: 10
+      # /vision/overlay (everything the robot sees: detectors, QR, ArUco) at 5 frames a
+      # second: it draws only while Foxglove shows it, and 15 cost ~8 % of a core.
+      overlay_rate_hz: 5.0
+      # Camera frames per second.
+      camera_fps: 15
       scan_raw: /laser_scan                 # RPLidar (sllidar_ros2, started by robot_bringup)
       cmd_vel_in: /cmd_vel_in               # through the velocity relay (limits, timeout)
       # The RPLidar is mounted with its 0 deg pointing backwards: laser_joint yaw = 180 deg.
@@ -418,10 +420,9 @@ steps:
   # Foxglove: the camera image with every detector's result drawn on it (ArUco, logos,
   # far / near boxes, QR) on /vision/overlay. Draws only while someone watches it.
   - name: vision_overlay
-    when: {debug_tools: "on"}    # real robot: only with debug:=true
     stage: quality
     critical: false
-    cmd: "ros2 run main_ros vision_overlay --ros-args -p image_topic:={image_topic} -p max_rate_hz:=15.0 -p use_sim_time:={use_sim_time}"
+    cmd: "ros2 run main_ros vision_overlay --ros-args -p image_topic:={image_topic} -p max_rate_hz:={overlay_rate_hz} -p use_sim_time:={use_sim_time}"
     ready:
       - node: /vision_overlay
     timeout_s: 30
@@ -556,7 +557,10 @@ steps:
     modes: [real]
     when: {forklift: real}
     stage: restocking
-    cmd: "ros2 run main_ros forklift_support_case --image-topic /camera/image_rect --rate-hz 2"   # 2 Hz: less CPU on the 2 GB Jetson; the bridge waits up to 10 s for a stable case
+    # --on-demand: it decodes camera images only while the bridge waits for the case at
+    # the start of a pick (it took ~13 % of a core all the time); 3 Hz there gives the
+    # 5 agreeing votes in under 2 s (the bridge waits up to case_wait_s = 10 s)
+    cmd: "ros2 run main_ros forklift_support_case --image-topic /camera/image_rect --rate-hz 3 --on-demand"
     ready:
       - message: /forklift/support_case
     timeout_s: 30

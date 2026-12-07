@@ -1645,15 +1645,16 @@ class RestockCore:
         return now >= ph['pose_wait_until']
 
     def _tick_BOX_LOOK(self, now):
+        if 'decide_until' in self.ph:            # measured: waiting for fresh odometry
+            if self._odom() is not None or now >= self.ph['decide_until']:
+                self.ph.pop('decide_until')
+                self._dock_decide(self.ph['stage'])   # still none: it looks again
+            return
         if now < self.ph['look_until']:
             return
         st, ph = self.s, self.ph
         if not self._poses_ready(now, 'measuring the box'):
             return
-        # the pose the measurement uses: the robot stands still for the look, so it is
-        # still right afterwards even if the measurement itself took longer than
-        # pose_max_age on a busy Jetson (the odometry callbacks wait for this tick)
-        still = self._odom()
         m = self._measure(ph['stage'])
         if m.get('why') and not ph['extended']:
             # too few frames (a slow or flickering detector): look a bit longer
@@ -1670,7 +1671,13 @@ class RestockCore:
             return
         self._event(m['text'])
         self.dock['line'], self.dock['line_map'] = m['line'], m['line_map']
-        self._dock_decide(ph['stage'], still)
+        if self._odom() is None:
+            # the measurement took longer than pose_max_age on a busy Jetson (the
+            # odometry callbacks wait for this tick): keep the line, decide as soon as
+            # the odometry is fresh again instead of measuring all over
+            ph['decide_until'] = now + st.pose_wait_s
+            return
+        self._dock_decide(ph['stage'])
 
     def _measure(self, stage):
         """The face from the frames of this look. A dict with 'line' (odometry frame),
@@ -2288,11 +2295,9 @@ class RestockCore:
         return True
 
     # ── what next after a look ───────────────────────────────────────────
-    def _dock_decide(self, stage, still=None):
+    def _dock_decide(self, stage):
         box, st = self.box, self.s
         odom = self._odom()
-        if odom is None and still is not None:
-            odom = still                  # stood still since the look's own pose
         if odom is None:
             # no pose at all right now (the measurement itself had one): look again
             # rather than drive on nothing

@@ -75,18 +75,25 @@ def _names(mode, **ph):
 
 def test_debug_scripts_only_with_debug_on_the_real_robot():
     real = _names('real')
-    assert 'vision_overlay' not in real and 'forklift_diag' not in real
-    assert {'camera', 'vision_gpu', 'qr_reader', 'forklift_controller', 'forklift_operate',
-            'forklift_home', 'forklift_support_case', 'forklift'} <= set(real)
-    dbg = _names('real', debug_tools='on')
-    assert 'vision_overlay' in dbg and 'forklift_diag' in dbg
-    assert 'vision_overlay' in _names('sim')                  # the Spark keeps it
+    assert 'forklift_diag' not in real
+    assert {'camera', 'vision_gpu', 'vision_overlay', 'qr_reader', 'forklift_controller',
+            'forklift_operate', 'forklift_home', 'forklift_support_case', 'forklift'} <= set(real)
+    assert 'forklift_diag' in _names('real', debug_tools='on')
+    assert 'vision_overlay' in _names('sim')
+
+
+def test_the_overlay_stays_on_but_slower_on_the_real_robot():
+    cfg = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))
+    assert float(cfg['modes']['real']['placeholders']['overlay_rate_hz']) == 5.0
+    assert float(cfg['modes']['sim']['placeholders']['overlay_rate_hz']) == 15.0
+    assert '{overlay_rate_hz}' in _names('real')['vision_overlay'].cmd
 
 
 def test_no_launch_process_and_slower_camera_and_qr_on_the_real_robot():
     real = _names('real')
-    cam = real['camera'].cmd.format(camera_fps=10)
-    assert cam.startswith('ros2 run main_ros camera_direct') and '--framerate 10' in cam
+    cam = real['camera'].cmd
+    assert cam.startswith('ros2 run main_ros camera_direct') and '{camera_fps}' in cam
+    assert '--on-demand' in real['forklift_support_case'].cmd
     assert 'robot_description_direct' in real['robot_description'].cmd
     cfg = yaml.safe_load(open(CONFIG / 'program_manager.yaml'))
     real_cfg = cfg['modes']['real']
@@ -167,18 +174,44 @@ def test_a_oneshot_that_fails_stops_the_bringup():
 
 
 # ── the look's measurement took longer than pose_max_age ───────────────────
-def test_the_face_line_uses_the_pose_from_before_the_measurement():
+def _look_core(odom_after):
     import test_restock_real_run3 as R3
-    c = R3.bare_core(pose=None, odom=None)         # stale once the measurement is done
-    c.dock = {'line': (1.0, 0.0, math.pi)}
-    went = []
-    c._goto = lambda phase, **kw: went.append((phase, kw))
-    c._dock_decide('far', still=(0.0, 0.0, 0.0))
-    assert not any('no odometry' in e for e in c.events)
-    assert went and went[0] != ('BOX_LOOK', {'stage': 'far'})
-    c2 = R3.bare_core(pose=None, odom=None)        # no pose at all: look again, as before
-    c2.dock = {'line': (1.0, 0.0, math.pi)}
-    went2 = []
-    c2._goto = lambda phase, **kw: went2.append((phase, kw))
-    c2._dock_decide('far')
-    assert went2 == [('BOX_LOOK', {'stage': 'far'})]
+    c = R3.bare_core()
+    state = {'odom': (0.0, 0.0, 0.0)}
+    c.p.odom_pose = lambda: state['odom']
+    c.p.slam_pose = lambda: state['odom']
+    c.ph = {'look_until': 0.0, 'stage': 'far', 'extended': False}
+    c.dock = {}
+
+    def measure(stage):
+        state['odom'] = odom_after            # the measurement outlasted pose_max_age
+        return {'text': 'look', 'line': (1.0, 0.0, math.pi), 'line_map': None,
+                'spread': 0.0}
+    c._measure = measure
+    decided = []
+    c._dock_decide = lambda stage: decided.append((stage, c._odom()))
+    return c, state, decided
+
+
+def test_a_slow_measurement_waits_for_fresh_odometry_then_decides():
+    c, state, decided = _look_core(None)
+    c._tick_BOX_LOOK(1.0)
+    assert decided == [] and c.dock['line'] == (1.0, 0.0, math.pi)   # not decided on None
+    c._tick_BOX_LOOK(1.1)
+    assert decided == []
+    state['odom'] = (0.0, 0.0, 0.0)                                   # callbacks caught up
+    c._tick_BOX_LOOK(1.2)
+    assert decided == [('far', (0.0, 0.0, 0.0))]
+
+
+def test_no_odometry_for_pose_wait_s_hands_over_to_look_again():
+    c, state, decided = _look_core(None)
+    c._tick_BOX_LOOK(1.0)
+    c._tick_BOX_LOOK(1.0 + c.s.pose_wait_s)
+    assert decided == [('far', None)]          # _dock_decide then looks again (run3 test)
+
+
+def test_a_fast_measurement_decides_right_away():
+    c, state, decided = _look_core((0.0, 0.0, 0.0))
+    c._tick_BOX_LOOK(1.0)
+    assert decided == [('far', (0.0, 0.0, 0.0))]

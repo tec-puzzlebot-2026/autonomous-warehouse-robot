@@ -179,7 +179,7 @@ class ProgramManager(Node):
         restock_only = restock_only or bool(deliver_only)
         # Debug: every detector on the whole mission (ArUco too), for the overlay
         self.vision_debug = bool(self.declare_parameter('vision_debug', False).value)
-        # Debug tools (vision_overlay, forklift_diag, the top capture): off on the robot
+        # Debug tools (forklift_diag, the top capture): off on the robot
         # by default (the 2 GB Jetson ran out of RAM), on with debug:=true
         debug = str(self.declare_parameter('debug', False).value).strip().lower()
         self.debug_tools = debug in ('true', '1', 'yes', 'on') or self.vision_debug

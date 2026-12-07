@@ -53,7 +53,11 @@ def _import_bridge():
     mod('geometry_msgs')
     mod('geometry_msgs.msg', Twist=_Any)
     mod('std_msgs')
-    mod('std_msgs.msg', Float64=_Any, String=_Any)
+    class _Bool:
+        def __init__(self, data=False):
+            self.data = data
+
+    mod('std_msgs.msg', Bool=_Bool, Float64=_Any, String=_Any)
     mod('warehouse_msgs')
     mod('warehouse_msgs.action', PickBox=_Action, SetDownBox=_Action)
     try:
@@ -85,8 +89,15 @@ def _bridge(case=None, case_wait=0.3):
     fb = _import_bridge()
     b = object.__new__(fb.ForkliftBridge)
     b.case_heights = {'PISO': 0.0, 'RACK': 28.5, 'PLATAFORMA': 60.0}
-    b.case = (case, time.monotonic()) if case else ('', 0.0)
+    b.case = ('', 0.0)
     b.case_wait = case_wait
+    b.enables = []
+
+    def enable(msg):            # forklift_support_case --on-demand answers when enabled
+        b.enables.append(msg.data)
+        if msg.data and case:
+            b.case = (case, time.monotonic())
+    b.case_enable_pub = types.SimpleNamespace(publish=enable)
     b.pick_cfg = {'face_source': 'classical', 'lift_max_height_mm': 246,
                   'camera_case_heights_mm': b.case_heights, 'first_level_mm': 20,
                   'min_pick_distance_m': 0.225, 'max_pick_distance_m': 0.368}
@@ -102,6 +113,7 @@ def test_mission_floor_goal_on_a_rack_case_lifts_to_the_rack_height():
     b = _bridge('RACK')
     res = b.execute_pick(_Goal(level=0))
     assert res.success and b.calls == [('measured', None, 28.5)]
+    assert b.enables[0] is True and b.enables[-1] is False   # classifier only meanwhile
 
 
 def test_mission_first_goal_on_the_floor_case_uses_zero():
