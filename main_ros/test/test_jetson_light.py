@@ -296,3 +296,46 @@ def test_a_lift_fault_stops_the_pick_retries_for_the_operator():
     c, went, held, awaited, drives = _dock_core(None, None)
     c._pick_failed('box_01 PickBox: lift FAULT: Falla FPGA: encoder=-1438')
     assert held and 'FAULT' in held[0][0] and held[0][1] == 'BOX_LOOK' and not awaited
+
+
+def test_overlay_on_by_default_and_off_with_overlay_false():
+    assert 'vision_overlay' in _names('real') and 'vision_overlay' in _names('sim')
+    assert 'vision_overlay' not in _names('real', overlay='off')
+
+
+# ── forks always down before a pick and after a box task (run of 2026-12-07) ──
+def _forks_core(height):
+    c, went, held, awaited, drives = _dock_core(None, None)
+    c.p.lift_height = height
+    downs = []
+    c.p.set_down = lambda box_id, where: downs.append(where) or 'handle'
+    c.phase = 'PICK'
+    return c, went, held, awaited, downs
+
+
+def test_raised_forks_are_lowered_before_the_pick():
+    c, went, held, awaited, downs = _forks_core(48.0)
+    started = []
+    c._start_pick = lambda: started.append(True)
+    c.ph = {}
+    c._enter_PICK()
+    assert downs == ['forks_down'] and not started
+    awaited[0][0]()                                   # lowered: now the pick
+    assert started == [True]
+    c2, _, _, _, downs2 = _forks_core(0.4)            # already down: straight to the pick
+    started2 = []
+    c2._start_pick = lambda: started2.append(True)
+    c2.ph = {}
+    c2._enter_PICK()
+    assert downs2 == [] and started2 == [True]
+
+
+def test_a_failed_box_task_lowers_the_forks_before_the_next_box():
+    c, went, held, awaited, downs = _forks_core(52.0)
+    c.box.status, c.box.notes = 'seen', []
+    c.log = None
+    c._vision = lambda *a: None
+    c._box_end('failed', 'PickBox failed 2 times')
+    assert downs == ['forks_down'] and not went
+    awaited[0][0]()
+    assert went == [('RESUME_GO', {})]

@@ -324,6 +324,8 @@ class RestockSettings:
     nav_timeout_s: float = 120.0
     align_timeout_s: float = 45.0
     drive_timeout_s: float = 20.0
+    # forks higher than this [mm] when a pick starts or a box task ends: lowered first
+    forks_down_mm: float = 5.0
     # Into a trailer that stalls (a wheel caught on the trailer): having driven at least
     # this share of the way in, the box is set down where the robot is; less, it backs
     # out the way it came and waits at the entrance (Sendero has no path from inside).
@@ -2755,7 +2757,40 @@ class RestockCore:
         return G.face_from_mask(cam, d['polygon'], d.get('frame') or [2 * cam.cx, 2 * cam.cy],
                                 self._level_z(level))
 
+    def _forks_up(self):
+        """The lift's height when the forks are above forks_down_mm, else None (down,
+        or no lift height known)."""
+        h = getattr(self.p, 'lift_height', None)
+        try:
+            h = float(h)
+        except (TypeError, ValueError):
+            return None
+        return h if h > self.s.forks_down_mm else None
+
+    def _forks_down_then(self, then, why):
+        """Lower the forks (SetDownBox) when they are up, then then(); a failure to lower
+        stops for the operator (a pick with raised forks hits the box or the rack)."""
+        h = self._forks_up()
+        if h is None:
+            then()
+            return
+        box_id = self.box.id if self.box else '-'
+        self._event(f'{box_id}: forks still up at {h:.0f} mm {why}: lowering them first')
+        self.detail = f'{box_id}: lowering the forks ({h:.0f} mm)'
+        self._await(self.p.set_down(box_id, 'forks_down'), self.s.set_down_timeout_s,
+                    then,
+                    lambda r: self._hold_error(f'{box_id}: cannot lower the forks ({r}); '
+                                               'check the lift', self.phase),
+                    'lower the forks')
+
     def _enter_PICK(self):
+        if self._forks_up() is not None and not self.ph.get('forks_checked'):
+            self.ph['forks_checked'] = True
+            self._forks_down_then(self._start_pick, 'before the pick')
+            return
+        self._start_pick()
+
+    def _start_pick(self):
         box = self.box
         gap = self.s.ready_gap
         if self._vision_mode() and self.dock.get('gap') is not None:
@@ -3387,7 +3422,8 @@ class RestockCore:
         if str(self.s.debug_carry or '').strip():
             self._finish(f'COMPLETE: deliver_only: {box.company} box {status} ({reason})')
             return
-        self._goto('RESUME_GO')
+        # never drive on to the next box with the forks up (it would hit that box)
+        self._forks_down_then(lambda: self._goto('RESUME_GO'), 'after this box')
 
     def _finish(self, outcome):
         self._vision()

@@ -42,6 +42,7 @@ modes:
       cmd_vel_in: /cmd_vel                  # velocity commands (Sendero, Frontera, restock)
       debug_tools: "on"                     # the Spark has the memory
       overlay_rate_hz: 15.0                 # /vision/overlay frames per second
+      overlay: "on"                         # vision_overlay (overlay:=false at launch: off)
       # The sim forklift does not turn in place below ~0.8 rad/s (0.8 jerky, 1.0 smooth):
       # restocking's own turns start at this (restock.yaml turn_min_speed otherwise).
       turn_min_speed: 1.0
@@ -110,6 +111,7 @@ modes:
       # /vision/overlay (everything the robot sees: detectors, QR, ArUco) at 5 frames a
       # second: it draws only while Foxglove shows it, and 15 cost ~8 % of a core.
       overlay_rate_hz: 5.0
+      overlay: "on"                         # overlay:=false at launch: not started
       # Camera frames per second. 10: every image subscriber (vision_gpu, the overlay,
       # the QR reader, pick_back, the support case) decodes a third fewer frames; the
       # models run at 2-5 Hz and the overlay at 5, so nothing sees less. 15 if needed.
@@ -422,6 +424,7 @@ steps:
   # Foxglove: the camera image with every detector's result drawn on it (ArUco, logos,
   # far / near boxes, QR) on /vision/overlay. Draws only while someone watches it.
   - name: vision_overlay
+    when: {overlay: "on"}         # overlay:=false at launch: not started (~70 MB, ~8 % CPU)
     stage: quality
     critical: false
     cmd: "ros2 run main_ros vision_overlay --ros-args -p image_topic:={image_topic} -p max_rate_hz:={overlay_rate_hz} -p use_sim_time:={use_sim_time}"

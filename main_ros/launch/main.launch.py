@@ -20,6 +20,7 @@ One run, four stages; after each one the monitor waits for a key (S next, K skip
     start_pose:=origin | x,y,yaw     with map:=, the robot's pose is sent for you
     restock_only:=true               with map:=, straight on to stages 3 and 4
     vision_debug:=true               every detector on the whole mission (/vision/overlay)
+    overlay:=false                   no /vision/overlay (lighter Jetson for a full run)
     debug:=true                      real robot: the debugging scripts too (forklift_diag,
                                      the top capture); off by default to keep the 2 GB
                                      Jetson's RAM and CPU for the mission
@@ -82,6 +83,7 @@ def generate_launch_description():
             'vision_debug': ParameterValue(LaunchConfiguration('vision_debug'),
                                            value_type=bool),
             'debug': ParameterValue(LaunchConfiguration('debug'), value_type=bool),
+            'overlay': ParameterValue(LaunchConfiguration('overlay'), value_type=str),
         }],
         # Give the Program Manager time to halt the robot and close every
         # script after Ctrl+C before launch escalates to SIGTERM / SIGKILL.
@@ -111,6 +113,9 @@ def generate_launch_description():
         DeclareLaunchArgument('vision_debug', default_value='false',
                               description='every detector (ArUco, logos, boxes, QR) on the '
                               'whole mission: all of them on /vision/overlay'),
+        DeclareLaunchArgument('overlay', default_value='',
+                              description='false = no vision_overlay (/vision/overlay in '
+                              'Foxglove): a lighter Jetson; "" = program_manager.yaml (on)'),
         DeclareLaunchArgument('debug', default_value='false',
                               description='true = the debugging scripts too: forklift_diag, '
                               'the top capture (real robot: off by default)'),

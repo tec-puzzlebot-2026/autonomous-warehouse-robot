@@ -183,6 +183,8 @@ class ProgramManager(Node):
         # by default (the 2 GB Jetson ran out of RAM), on with debug:=true
         debug = str(self.declare_parameter('debug', False).value).strip().lower()
         self.debug_tools = debug in ('true', '1', 'yes', 'on') or self.vision_debug
+        # overlay:=false: no vision_overlay (Foxglove's /vision/overlay); "" = the yaml
+        overlay = str(self.declare_parameter('overlay', '').value or '').strip().lower()
         # real | nofork (= placeholder): overrides the mode's forklift (program_manager.yaml)
         forklift_arg = str(self.declare_parameter('forklift', '').value or '').strip().lower()
         # wheels | laser: overrides the mode's odom_source (program_manager.yaml)
@@ -211,6 +213,11 @@ class ProgramManager(Node):
             if key.endswith('_model') and not os.path.isabs(value):
                 value = os.path.join(self.placeholders['models_dir'], value)
             self.placeholders[key] = value
+        if overlay:
+            self.placeholders['overlay'] = ('off' if overlay in ('false', '0', 'no', 'off')
+                                            else 'on')
+        if self.vision_debug:
+            self.placeholders['overlay'] = 'on'
         if self.debug_tools:
             self.placeholders['debug_tools'] = 'on'
         self.placeholders.setdefault('debug_tools', 'off')
