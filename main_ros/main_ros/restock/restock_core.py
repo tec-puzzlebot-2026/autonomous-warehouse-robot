@@ -743,6 +743,11 @@ class RestockCore:
     # in, the pick, the delivery) every model is off unless a phase asks for one.
     SEARCH_PHASES = ('PATROL_GO', 'PATROL_LOOK')
 
+    def _qr_if_needed(self):
+        """('qr',) while this box's company is unknown, else () (already read)."""
+        box = self.box
+        return ('qr',) if box is None or box.company is None else ()
+
     def _vision(self, *on, quiet=False):
         """Switch the detectors: only `on` run, plus the far detector while searching
         (boxes_always_on). quiet: not even that."""
@@ -1651,7 +1656,9 @@ class RestockCore:
             if yaw is not None:
                 box.yaw = self.dock['map_yaw'] = yaw
         self.p.send_velocity(0.0, 0.0)
-        self._vision(*self._look_streams(), 'qr')
+        # the QR reader only while the company is unknown: once read, it stays off until
+        # the next box (it took ~95 % of a core on the Jetson)
+        self._vision(*self._look_streams(), *self._qr_if_needed())
         self.ph.update(stage=stage, extended=extended)
         self.ph['look_from'] = self.p.now() + st.look_settle_s
         self.ph['look_until'] = self.ph['look_from'] + st.dock_look_s
@@ -2613,7 +2620,7 @@ class RestockCore:
     def _enter_INSPECT_READ(self, face='front'):
         self.ph['face'] = face
         self.detail = f'{self.box.id}: reading the QR code ({face} face)'
-        self._start_look(('box_target', 'qr'), self.s.read_s)
+        self._start_look(('box_target', *self._qr_if_needed()), self.s.read_s)
 
     def _tick_INSPECT_READ(self, now):
         if not self._look_done(now):

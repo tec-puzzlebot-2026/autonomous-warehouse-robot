@@ -85,6 +85,7 @@ class ForkliftBridge(Node):
         self.set_down_settle = float(p('set_down_settle_s', 1.0).value)
         self.pick_timeout = float(p('pick_timeout_s', 240.0).value)
         self.set_down_timeout = float(p('set_down_timeout_s', 30.0).value)
+        self.set_down_ok_mm = float(p('set_down_ok_mm', 8.0).value)
         self.case_wait = float(p('case_wait_s', 8.0).value)
         with open(self.cfg_file) as f:
             self.pick_cfg = json.load(f)
@@ -104,6 +105,12 @@ class ForkliftBridge(Node):
         self.create_subscription(String, 'pick_back_real/result', self.on_result, 10,
                                  callback_group=group)
         self.create_subscription(String, 'forklift/state', self.on_lift_state, 10,
+                                 callback_group=group)
+        # the lift's height: SetDownBox also ends when the forks are at the bottom even
+        # if no ARRIVED comes (a 0 mm goal waits for the D3/D5 switch, which a box
+        # resting on a trailer floor can keep the forks from pressing)
+        self.height = (None, 0.0)
+        self.create_subscription(Float64, 'forklift/current_height_mm', self.on_height, 10,
                                  callback_group=group)
         # Three-case pick config: {PISO|RACK|PLATAFORMA: fork goal mm} and the camera
         # classifier's last stable case (label, wall time).
@@ -175,6 +182,16 @@ class ForkliftBridge(Node):
             time.sleep(0.05)
         seen = f'last "{last}"' if last else 'no /forklift/support_case (forklift_support_case?)'
         return None, f'no stable support case in {self.case_wait:.0f} s ({seen})'
+
+    def on_height(self, msg):
+        self.height = (float(msg.data), time.monotonic())
+
+    def low_height(self):
+        """The fresh lift height when it is down (<= set_down_ok_mm), else None."""
+        h, t = getattr(self, 'height', (None, 0.0))
+        if h is None or time.monotonic() - t > 1.0:
+            return None
+        return h if h <= self.set_down_ok_mm else None
 
     def on_lift_state(self, msg):
         if msg.data.startswith('GOAL_SENT'):
@@ -375,15 +392,29 @@ class ForkliftBridge(Node):
                 return False, 'no lift node (forklift_operate / sim_forklift)', False
             self.status['lift'], self.status['lift_ack'] = '', False
             pub.publish(Float64(data=self.set_down_mm))
-            sent = time.monotonic()
+            sent = last_pub = time.monotonic()
+            low_since = None
             self.feedback(goal_handle, SetDownBox, f'lowering to {self.set_down_mm:.0f} mm')
             while True:
                 if goal_handle.is_cancel_requested:
                     return False, 'canceled', True
                 state, acked = self.status['lift'], self.status['lift_ack']
-                if acked and state.startswith(('FAULT', 'GOAL_NOT_REACHED')):
+                now = time.monotonic()
+                if not acked and now - last_pub > 3.0:
+                    pub.publish(Float64(data=self.set_down_mm))   # not taken: once more
+                    last_pub = now
+                low = self.low_height()
+                low_since = (low_since or now) if low is not None else None
+                if acked and state.startswith('FAULT'):
                     return False, 'lift: ' + state, False
-                if acked and state == 'ARRIVED':
+                if acked and state.startswith('GOAL_NOT_REACHED') and low is None:
+                    return False, 'lift: ' + state, False
+                if (acked and state == 'ARRIVED') or \
+                        (low_since is not None and now - low_since >= 1.0):
+                    if state != 'ARRIVED':
+                        self.get_logger().info(
+                            f'SetDownBox: forks down at {low:.1f} mm (lift state "{state}" '
+                            f'without ARRIVED): the box is set down')
                     self.feedback(goal_handle, SetDownBox, 'forks down; the box settles')
                     t_end = self.now_s() + self.set_down_settle
                     while self.now_s() < t_end:
@@ -393,7 +424,11 @@ class ForkliftBridge(Node):
                     self.feedback(goal_handle, SetDownBox, 'box on the floor')
                     return True, '', False
                 if time.monotonic() - sent > self.set_down_timeout:
-                    return False, f'lift did not arrive in {self.set_down_timeout:.0f} s', False
+                    h = getattr(self, 'height', (None, 0.0))[0]
+                    return False, (f'lift did not arrive in {self.set_down_timeout:.0f} s '
+                                   f'(state "{state or "-"}", goal '
+                                   f'{"taken" if acked else "never taken"}, height '
+                                   f'{"-" if h is None else f"{h:.1f} mm"})'), False
                 time.sleep(0.05)
         finally:
             self.destroy_publisher(pub)

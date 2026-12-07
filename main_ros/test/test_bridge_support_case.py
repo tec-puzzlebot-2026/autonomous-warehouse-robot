@@ -145,8 +145,8 @@ def test_the_trial_keeps_its_own_path():
 def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():
     """pick_back no longer measures the face: from Phase 4's hand-off (fork tips
     dock_handoff_gap from the face) it drives fixed_pallet_gap_m + insertion_depth_m.
-    The forks must end inside the pallet (4 to 10 cm), and the drive is 18.5 cm
-    (11 + 7.5) as set on the real arena."""
+    The forks must end inside the pallet (4 to 10 cm), and the drive is 17.5 cm
+    (10 + 7.5) as set on the real arena (18.5 went 1 cm too deep)."""
     import yaml
     from main_ros.manipulation.control_forklift.pick_geometry import PickConfig
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'config')
@@ -154,9 +154,12 @@ def test_phase4_hand_off_and_the_fixed_gap_pick_put_the_forks_in_the_pallet():
     restock = yaml.safe_load(open(os.path.join(here, 'restock.yaml')))['restock']
     drive = cfg.fixed_pallet_gap_m + cfg.insertion_depth_m
     inside = drive - restock['dock_handoff_gap']
-    assert abs(drive - 0.185) < 1e-6 and 0.04 <= inside <= 0.10
+    assert abs(drive - 0.175) < 1e-6 and 0.04 <= inside <= 0.10
     assert abs(restock['robot_front_x'] - cfg.fork_reach_m) < 0.005
-    assert all(v == 50.0 for v in cfg.camera_case_lift_travel_mm.values())
+    # the lift is sent 58 mm up and a stall at most 8 mm short counts: the box ends at
+    # 50 mm or more (the motor stalls a few mm short under a box)
+    assert all(v == 58.0 for v in cfg.camera_case_lift_travel_mm.values())
+    assert cfg.lift_travel_mm == 58 and cfg.lift_travel_mm - cfg.lift_stall_accept_mm >= 50
 
 
 def test_a_lift_in_fault_fails_the_pick_at_once():
@@ -164,3 +167,40 @@ def test_a_lift_in_fault_fails_the_pick_at_once():
     b.status = {'lift': 'FAULT: Falla FPGA: encoder sin avance; encoder=-1438'}
     res = b.execute_pick(_Goal(level=0))
     assert not res.success and 'FAULT' in res.reason and b.calls == []
+
+
+def _lowering_bridge(height, state=''):
+    b = _bridge('PISO')
+    pub = types.SimpleNamespace(get_subscription_count=lambda: 1, publish=lambda m: None)
+    b.create_publisher = lambda *a, **k: pub
+    b.destroy_publisher = lambda p: None
+    b.feedback = lambda *a: None
+    b.now_s = time.monotonic
+    b.set_down_mm, b.set_down_settle, b.set_down_timeout, b.set_down_ok_mm = 0.0, 0.0, 2.5, 8.0
+    b.status = {'lift': state, 'lift_ack': False}
+    b.height = (height, time.monotonic())
+    gh = types.SimpleNamespace(is_cancel_requested=False)
+
+    def keep_fresh():                       # forklift_operate keeps publishing the height
+        while not getattr(b, '_stop', False):
+            b.height = (height, time.monotonic())
+            time.sleep(0.05)
+    import threading
+    threading.Thread(target=keep_fresh, daemon=True).start()
+    return b, gh
+
+
+def test_set_down_ends_when_the_forks_are_down_even_without_arrived():
+    """Run of 2026-12-07 (walnut): the 0 mm goal never reported ARRIVED (the box on the
+    trailer floor), SetDownBox timed out twice. Forks at the bottom = set down."""
+    b, gh = _lowering_bridge(1.2)
+    ok, reason, canceled = b.lower(gh)
+    b._stop = True
+    assert ok and not canceled
+
+
+def test_set_down_still_times_out_with_the_forks_up_and_says_why():
+    b, gh = _lowering_bridge(45.0)
+    ok, reason, _ = b.lower(gh)
+    b._stop = True
+    assert not ok and 'never taken' in reason and '45.0 mm' in reason

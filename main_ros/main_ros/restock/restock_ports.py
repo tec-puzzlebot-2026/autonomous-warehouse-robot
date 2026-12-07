@@ -227,12 +227,16 @@ class RestockPorts:
         self.topics.update(pc.get('topics', {}) or {})
         mc = pc.get('motion', {}) or {}
         self.drive_speed = float(mc.get('drive_speed', 0.06))
+        # backing up (out of a trailer, after a pick): its own speed and floor, a bit
+        # faster on the real robot so a wheel catching on the trailer does not stall it
+        self.reverse_speed = float(mc.get('reverse_speed', self.drive_speed))
         self.turn_speed = float(mc.get('turn_speed', 0.5))
         # Turning in place needs a minimum speed to break away (the sim forklift does
         # not turn at all at 0.4 rad/s). It starts at turn_min_speed and rises by
         # turn_min_step whenever a commanded turn does not move the heading for 1 s.
         # The same for driving: slower than this does not move the base (sim: ~0.05 m/s).
         self.v_floor = float(mc.get('drive_min_speed', 0.03))
+        self.v_floor_rev = float(mc.get('reverse_min_speed', self.v_floor))
         self.break_away = BreakAway(float(mc.get('turn_min_speed', 0.5)),
                                     float(mc.get('turn_min_max', 1.2)),
                                     float(mc.get('turn_min_step', 0.15)), log=log)
@@ -533,7 +537,10 @@ class RestockPorts:
             self.job.cancel()
         if abs(amount) < 1e-3:
             return _Done(True)
-        speed = self.drive_speed if kind == 'drive' else self.turn_speed
+        if kind == 'drive':
+            speed = self.reverse_speed if amount < 0 else self.drive_speed
+        else:
+            speed = self.turn_speed
         self.job = _MotionJob(kind, amount, self.odom, speed, centered, line)
         return self.job
 
@@ -628,8 +635,8 @@ class RestockPorts:
                 self.cmd_pub.publish(Twist())
                 self.job = None
                 return
-            v = math.copysign(min(max(job.speed, self.v_floor),
-                                  max(self.v_floor, 1.5 * abs(left))), left)
+            floor = self.v_floor_rev if job.amount < 0 else self.v_floor
+            v = math.copysign(min(max(job.speed, floor), max(floor, 1.5 * abs(left))), left)
             target = sth                                      # hold the heading
             off = None                                        # m left of where to be
             if job.centered and job.amount > 0:

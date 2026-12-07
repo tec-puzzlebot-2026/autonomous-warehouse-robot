@@ -13,9 +13,9 @@
   "first_level_mm": 20,
   "fork_clearance_mm": 3,
   "insertion_depth_m": 0.075,
-  "fixed_pallet_gap_m": 0.11,
+  "fixed_pallet_gap_m": 0.10,
   "lift_stall_accept_mm": 8.0,
-  "lift_travel_mm": 50,
+  "lift_travel_mm": 58,
   "min_pick_distance_m": 0.225,
   "max_pick_distance_m": 0.368,
   "max_lateral_error_m": 0.018,
@@ -75,8 +75,8 @@
     "PLATAFORMA": 60.0
   },
   "camera_case_lift_travel_mm": {
-    "PISO": 50.0,
-    "RACK": 50.0,
-    "PLATAFORMA": 50.0
+    "PISO": 58.0,
+    "RACK": 58.0,
+    "PLATAFORMA": 58.0
   }
 }

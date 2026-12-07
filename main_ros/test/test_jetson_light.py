@@ -339,3 +339,11 @@ def test_a_failed_box_task_lowers_the_forks_before_the_next_box():
     assert downs == ['forks_down'] and not went
     awaited[0][0]()
     assert went == [('RESUME_GO', {})]
+
+
+def test_the_qr_reader_stays_off_once_the_company_is_known():
+    c, *_ = _dock_core(None, None)
+    c.box.company = None
+    assert c._qr_if_needed() == ('qr',)
+    c.box.company = 'walnut'
+    assert c._qr_if_needed() == ()
