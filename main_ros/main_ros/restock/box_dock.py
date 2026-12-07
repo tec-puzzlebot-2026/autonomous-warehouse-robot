@@ -296,7 +296,7 @@ def choose_level(cam, bbox, frame_wh, spec, normal, level, guess=None, margin=0.
     return level, fits[level]
 
 
-def plausible(fit, max_height_ratio=1.5, max_edge_px=25.0, max_edge_frac=0.3):
+def plausible(fit, max_height_ratio=1.5, max_edge_px=45.0, max_edge_frac=0.3):
     """A fit whose box agrees with the detection's top and bottom: its height (when both
     are in the image) within max_height_ratio, and each edge that is in the image within
     max(max_edge_px, max_edge_frac x the detection's height). Two boxes seen as one are
