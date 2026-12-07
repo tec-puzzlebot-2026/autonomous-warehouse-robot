@@ -48,6 +48,7 @@ Parameters:
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -196,7 +197,23 @@ class ForkliftBridge(Node):
             return None
         return h if h <= self.set_down_ok_mm else None
 
+    STOP_RE = re.compile(r'meta=(-?\d+(?:\.\d+)?)(?: mm)?, (?:objetivo=(-?\d+), )?'
+                         r'(?:posición|encoder)=(-?\d+)')
+    SENT_RE = re.compile(r'GOAL_SENT (-?\d+(?:\.\d+)?) mm \((-?\d+) cuentas')
+
+    def stopped_mm(self, state):
+        """The lift height [mm] in a GOAL_NOT_REACHED message (encoder counts turned
+        into mm with the counts per mm of the last nonzero GOAL_SENT), else None."""
+        m = self.STOP_RE.search(state)
+        cpm = getattr(self, 'counts_per_mm', None)
+        if not m or not cpm:
+            return None
+        return max(0.0, int(m.group(3)) / cpm)
+
     def on_lift_state(self, msg):
+        m = self.SENT_RE.match(msg.data)
+        if m and float(m.group(1)) > 0.5 and int(m.group(2)) > 0:
+            self.counts_per_mm = int(m.group(2)) / float(m.group(1))
         if msg.data.startswith('GOAL_SENT'):
             self.status['lift_ack'] = True      # published once: do not miss it between polls
             self.status['lift'] = ''            # states before it belong to an older goal
@@ -440,6 +457,19 @@ class ForkliftBridge(Node):
             if acked and state.startswith('FAULT'):
                 return False, 'lift: ' + state, False
             if acked and state.startswith('GOAL_NOT_REACHED') and low is None:
+                # "Motor detenido fuera de la tolerancia: meta=28, posición=0": a few counts
+                # off the 2 mm goal is still down (run of 2026-12-07: the box was set down
+                # at 0, this was read as a failure and the robot drove back in with it)
+                pos_mm = self.stopped_mm(state)
+                if pos_mm is not None and pos_mm <= self.set_down_ok_mm:
+                    self.get_logger().info(
+                        f'SetDownBox: the lift stopped at {pos_mm:.1f} mm ("{state}"): '
+                        'down, the box is set down')
+                    time.sleep(0.3)
+                    return True, '', False
+                if now - t_start < 1.5:
+                    time.sleep(0.05)              # the height topic may lag the state
+                    continue
                 return False, 'lift: ' + state, False
             if acked and state == 'ARRIVED':
                 time.sleep(0.3)                     # forklift_operate free for the next goal
@@ -461,6 +491,7 @@ class ForkliftBridge(Node):
                                f'state "{state or "-"}", height '
                                f'{"-" if h is None else f"{h:.1f} mm"})'), False
             time.sleep(0.05)
+
 
 def main(args=None):
     rclpy.init(args=args)

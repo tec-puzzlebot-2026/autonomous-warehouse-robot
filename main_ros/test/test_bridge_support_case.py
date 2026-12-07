@@ -231,3 +231,41 @@ def test_set_down_still_fails_with_the_forks_up_and_says_why():
     ok, reason, _ = b.lower(gh)
     b._stop = True
     assert not ok and '45.0 mm' in reason
+
+
+def test_set_down_at_the_bottom_counts_though_operate_says_goal_not_reached():
+    """Run of 2026-12-07 18:13: the 2 mm goal stopped at 0 counts ("meta=28, posición=0",
+    GOAL_NOT_REACHED), the height topic was not fresh, and the box set down was read as
+    a failure: the robot drove back into the trailer. Now the counts say it is down."""
+    b, gh, lift = _lowering_bridge(46.8, move=False)
+    b._stop = True                                   # no height topic at all
+    b.height = (None, 0.0)
+    b.set_down_mm, b.set_down_timeout = 2.0, 3.0
+    pub = b.create_publisher()
+
+    def publish(msg):
+        lift['sent'].append(msg.data)
+        b.on_lift_state(types.SimpleNamespace(data='GOAL_SENT 2.00 mm (28 cuentas; ventana 20 cuentas)'))
+        b.on_lift_state(types.SimpleNamespace(data=(
+            'GOAL_NOT_REACHED: Motor detenido fuera de la tolerancia de llegada: meta=28, '
+            'posición=0, error=28 cuentas, aceptado=20 cuentas')))
+    pub.publish = publish
+    ok, reason, _ = b.lower(gh)
+    assert ok, reason
+
+
+def test_set_down_stopped_high_still_fails():
+    b, gh, lift = _lowering_bridge(46.8, move=False)
+    b._stop = True
+    b.height = (None, 0.0)
+    b.set_down_mm, b.set_down_timeout = 2.0, 3.0
+    pub = b.create_publisher()
+
+    def publish(msg):
+        b.on_lift_state(types.SimpleNamespace(data='GOAL_SENT 2.00 mm (28 cuentas; ventana 20 cuentas)'))
+        b.on_lift_state(types.SimpleNamespace(data=(
+            'GOAL_NOT_REACHED: Encoder sin avance durante 0.5 s: meta=2.0 mm, objetivo=28, '
+            'encoder=500, error=472 cuentas')))
+    pub.publish = publish
+    ok, reason, _ = b.lower(gh)
+    assert not ok and 'GOAL_NOT_REACHED' in reason
